@@ -83,172 +83,21 @@ from lineage.sidecar import LineageSidecar
 from lineage.verifier import VerificationMode
 from lineage.workspace_agents import WorkspaceAssistantPeerApp, WorkspaceVaultMCPApp
 
-PROJECTED_SA_TOKEN_PATH = "/var/run/lct-sa/token"
-PROJECTED_CA_CERT_PATH = "/var/run/lct-sa/ca.crt"
-PROJECTED_K8S_API_TOKEN_PATH = "/var/run/lct-sa/k8s-api-token"
-LEGACY_K8S_SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-LEGACY_K8S_CA_CERT_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-
-K8S_SA_TOKEN_PATH = PROJECTED_SA_TOKEN_PATH
-K8S_CA_CERT_PATH = PROJECTED_CA_CERT_PATH
-LOOPBACK_SECRET_FILE = "/var/run/lct-loopback/secret"
-
-
-def resolve_sa_token_path(preferred: str = K8S_SA_TOKEN_PATH) -> str:
-    if os.path.exists(preferred):
-        return preferred
-    if os.path.exists(LEGACY_K8S_SA_TOKEN_PATH):
-        return LEGACY_K8S_SA_TOKEN_PATH
-    return preferred
-
-
-def _resolve_ca_cert_path(preferred: str = K8S_CA_CERT_PATH) -> str:
-    if os.path.exists(preferred):
-        return preferred
-    if os.path.exists(LEGACY_K8S_CA_CERT_PATH):
-        return LEGACY_K8S_CA_CERT_PATH
-    return preferred
-
-
-def create_ca_pop_jws(keypair: KeyPair, sa_jwt: str) -> str:
-    """Create a short-lived Proof-of-Possession JWS binding `public_jwk` to `sa_jwt`."""
-    return jws_sign_compact(
-        payload={
-            "jti": f"capop-{uuid.uuid4().hex}",
-            "iat": time.time(),
-            "jkt": keypair.jkt,
-            "sa_jwt_sha256": sha256_b64url(sa_jwt.encode("ascii")),
-        },
-        keypair=keypair,
-        typ="lct-ca-pop+jwt",
-    )
-
-
-def _extract_bearer(hdr: Optional[str]) -> str:
-    if not hdr or not isinstance(hdr, str):
-        raise ValueError("Missing Authorization Bearer header")
-    parts = hdr.strip().split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
-        raise ValueError("Malformed Authorization Bearer header")
-    return parts[1].strip()
-
-
-class K8sServiceAccountVerifier:
-    """Verifies Kubernetes projected ServiceAccount JWTs via real K8s OIDC RS256 JWKS."""
-
-    def __init__(
-        self,
-        jwks_url: str = "https://kubernetes.default.svc/openid/v1/jwks",
-        ca_cert_path: str = K8S_CA_CERT_PATH,
-        self_sa_token_path: str = PROJECTED_K8S_API_TOKEN_PATH,
-        expected_issuer: str = "https://kubernetes.default.svc.cluster.local",
-        allowed_audiences: Iterable[str] = ("lct-federation-ca",),
-    ) -> None:
-        self.jwks_url = jwks_url
-        self.ca_cert_path = ca_cert_path
-        self.self_sa_token_path = self_sa_token_path
-        self.expected_issuer = expected_issuer
-        self.allowed_audiences: FrozenSet[str] = frozenset(
-            str(a) for a in allowed_audiences if a
-        )
-        self._lock = threading.Lock()
-        self._keys_by_kid: Dict[str, Dict[str, Any]] = {}
-        self._last_refresh = 0.0
-
-    def _refresh_jwks(self) -> None:
-        tok_path = resolve_sa_token_path(self.self_sa_token_path)
-        ca_path = _resolve_ca_cert_path(self.ca_cert_path)
-        with open(tok_path, "r", encoding="utf-8") as fh:
-            bearer = fh.read().strip()
-        ssl_ctx = ssl.create_default_context(cafile=ca_path)
-        resp = httpx.get(
-            self.jwks_url,
-            headers={"Authorization": f"Bearer {bearer}"},
-            verify=ssl_ctx,
-            timeout=5.0,
-        )
-        resp.raise_for_status()
-        keys = resp.json().get("keys") or []
-        mapping: Dict[str, Dict[str, Any]] = {}
-        for k in keys:
-            if isinstance(k, dict) and k.get("kid"):
-                mapping[str(k["kid"])] = k
-        if not mapping:
-            raise CryptoError("Kubernetes OIDC JWKS returned zero signing keys")
-        with self._lock:
-            self._keys_by_kid = mapping
-            self._last_refresh = time.time()
-
-    def verify_sa_jwt(
-        self, sa_jwt: str, now: Optional[float] = None
-    ) -> Tuple[str, str, float]:
-        """Cryptographically verify K8s SA JWT (`iss`, `aud`, `exp`, `iat`, `nbf`, `sub`)."""
-        hdr, _, _, _ = jws_parse_unverified(sa_jwt)
-        kid = str(hdr.get("kid") or "")
-        with self._lock:
-            jwk = self._keys_by_kid.get(kid)
-            stale = (time.time() - self._last_refresh) > 300.0
-        if jwk is None or stale:
-            self._refresh_jwks()
-            with self._lock:
-                jwk = self._keys_by_kid.get(kid)
-        if jwk is None:
-            raise CryptoError(f"Unknown Kubernetes signing kid: {kid!r}")
-
-        _, claims = jws_verify_compact(sa_jwt, jwk, expected_typ=None)
-        now_ts = require_finite_timestamp(
-            time.time() if now is None else now, "now"
-        )
-
-        # 1. Strict OIDC Issuer validation (`[HIGH-M2-02]`)
-        iss = claims.get("iss")
-        if not isinstance(iss, str) or iss != self.expected_issuer:
-            raise CryptoError(
-                f"Invalid Kubernetes SA JWT issuer {iss!r} (expected {self.expected_issuer!r})"
-            )
-
-        # 2. Strict Projected Token Audience validation (`lct-federation-ca`)
-        raw_aud = claims.get("aud")
-        if isinstance(raw_aud, str):
-            aud_list = [raw_aud]
-        elif isinstance(raw_aud, list) and all(isinstance(x, str) for x in raw_aud):
-            aud_list = list(raw_aud)
-        else:
-            raise CryptoError("Kubernetes SA JWT missing or malformed aud claim")
-        if not any(a in self.allowed_audiences for a in aud_list):
-            raise CryptoError(
-                f"Kubernetes SA JWT audience {aud_list!r} not in allowed {sorted(self.allowed_audiences)!r}"
-            )
-
-        # 3. Mandatory finite `exp` + optional finite `iat` / `nbf` validation
-        if "exp" not in claims or claims.get("exp") is None:
-            raise CryptoError("Kubernetes SA JWT missing mandatory exp claim")
-        exp_ts = require_finite_timestamp(claims.get("exp"), "sa_jwt.exp")
-        if exp_ts <= now_ts - 5.0:
-            raise CryptoError("Kubernetes ServiceAccount token has expired")
-
-        if "iat" in claims and claims.get("iat") is not None:
-            iat_ts = require_finite_timestamp(claims.get("iat"), "sa_jwt.iat")
-            if iat_ts > now_ts + 30.0:
-                raise CryptoError("Kubernetes SA JWT iat is in the future")
-
-        if "nbf" in claims and claims.get("nbf") is not None:
-            nbf_ts = require_finite_timestamp(claims.get("nbf"), "sa_jwt.nbf")
-            if nbf_ts > now_ts + 30.0:
-                raise CryptoError("Kubernetes SA JWT is not yet valid (nbf in future)")
-
-        sub = str(claims.get("sub") or "")
-        # Standard Kubernetes SA subject: `system:serviceaccount:<namespace>:<sa_name>`
-        parts = sub.split(":")
-        if (
-            len(parts) != 4
-            or parts[0] != "system"
-            or parts[1] != "serviceaccount"
-            or not parts[2]
-            or not parts[3]
-        ):
-            raise CryptoError(f"Invalid Kubernetes ServiceAccount subject: {sub!r}")
-        return parts[2], parts[3], exp_ts
+from lineage.common.k8s_sa import (
+    K8S_CA_CERT_PATH,
+    K8S_SA_TOKEN_PATH,
+    K8sServiceAccountVerifier,
+    LEGACY_K8S_CA_CERT_PATH,
+    LEGACY_K8S_SA_TOKEN_PATH,
+    LOOPBACK_SECRET_FILE,
+    PROJECTED_CA_CERT_PATH,
+    PROJECTED_K8S_API_TOKEN_PATH,
+    PROJECTED_SA_TOKEN_PATH,
+    _extract_bearer,
+    _resolve_ca_cert_path,
+    create_ca_pop_jws,
+    resolve_sa_token_path,
+)
 
 
 class FederationCAService:
@@ -1242,6 +1091,11 @@ def main() -> None:
         audit_mode_ca = os.environ.get("AUDIT_MODE", "").strip().lower()
         fed_port_raw = os.environ.get("CA_FEDERATION_PORT", "").strip()
         fed_port = int(fed_port_raw) if fed_port_raw else None
+        ca_audit_port_raw = os.environ.get("CA_AUDIT_PORT", "").strip()
+        ca_audit_port = int(ca_audit_port_raw) if ca_audit_port_raw else None
+        req_oidc_ca = (
+            os.environ.get("LCT_REQUIRE_OIDC_USER_TOKEN", "false").strip().lower() == "true"
+        )
         key_dir = os.environ.get("CA_KEY_MATERIAL_DIR", "").strip()
         seed_store = _build_env_seed_store() if identity_addressing else None
         desc_store = (
@@ -1353,11 +1207,16 @@ def main() -> None:
                 else None
             ),
             oidc_verifier=ca_oidc_verifier,
+            require_oidc_user_token=req_oidc_ca,
             federation_trust_resolver=(
                 ca_audit_syncer.trust_resolver if ca_audit_syncer is not None else None
             ),
             authorized_auditors=auth_auditors or None,
             consent_issuer_policy=os.environ.get("CONSENT_ISSUER_POLICY", "").strip() or None,
+            audit_port=ca_audit_port,
+            mtls_trust_store=(
+                ca_audit_syncer.x509_trust_store if ca_audit_syncer is not None else None
+            ),
         )
         if ca_audit_syncer is not None:
             ca_audit_syncer.trust_resolver.register_domain_ca(svc.ca)
@@ -1368,6 +1227,15 @@ def main() -> None:
             if snap is None:
                 return
             ca_locs = snap.build_service_locators("ca_federation", transport="http-ro")
+            ca_audit_locs = (
+                snap.build_service_locators(
+                    "ca_audit",
+                    transport="mtls-tcp",
+                    spiffe_id=f"spiffe://{trust_domain}/authority/root",
+                )
+                if ca_audit_port is not None
+                else ()
+            )
             dir_locs = snap.build_service_locators(
                 "directory_federation",
                 transport="mtls-tcp",
@@ -1397,6 +1265,8 @@ def main() -> None:
             loc_map: Dict[str, Any] = {}
             if ca_locs:
                 loc_map["ca_bundle"] = ca_locs
+            if ca_audit_locs:
+                loc_map["ca_audit"] = ca_audit_locs
             if dir_locs and (registry_mode_ca != "centralized" or trust_domain == yp_dom_ca):
                 loc_map["directory_federation"] = dir_locs
             if registry_mode_ca == "centralized" and trust_domain == yp_dom_ca and (yp_locs or dir_locs):
@@ -1426,11 +1296,12 @@ def main() -> None:
             ca_audit_syncer.sync_all(require_all=False)
             ca_audit_syncer.start_background_refresh(interval_sec=2.0)
         print(
-            f"[domain-ca:{trust_domain}] Autonomous CA ready on 0.0.0.0:8090 (fed_port={fed_port}, allowed_ns={allowed_ns}, anchor={svc.trust_anchor})",
+            f"[domain-ca:{trust_domain}] Autonomous CA ready on 0.0.0.0:8090 (fed_port={fed_port}, audit_port={ca_audit_port}, allowed_ns={allowed_ns}, anchor={svc.trust_anchor})",
             flush=True,
         )
         try:
             while not stop_event.wait(timeout=600.0):
+                svc.renew_audit_tls()
                 if loc_watcher is not None:
                     cur_s = loc_watcher.current_snapshot()
                     if cur_s is not None:
@@ -1455,6 +1326,7 @@ def main() -> None:
         audit_csr_token_file = os.environ.get("AUDIT_CSR_TOKEN_FILE", "").strip()
         audit_mtls_bundle: Optional[WorkloadMTLSBundle] = None
         audit_public_bundle_box: Dict[str, Any] = {}
+        audit_public_bundle_lock = threading.Lock()
         tls_renew_stop = threading.Event()
         tls_renew_thread: Optional[threading.Thread] = None
 
@@ -1475,6 +1347,8 @@ def main() -> None:
                     },
                     headers={"Authorization": f"Bearer {csr_tok}"},
                     timeout=5.0,
+                    trust_env=False,
+                    follow_redirects=False,
                 )
                 resp_tls.raise_for_status()
                 d_tls = resp_tls.json()
@@ -1493,8 +1367,9 @@ def main() -> None:
             while time.time() < deadline_tls:
                 try:
                     init_leaf, init_iat, init_exp, pub_b = _issue_or_renew_audit_tls()
-                    audit_public_bundle_box.clear()
-                    audit_public_bundle_box.update(pub_b)
+                    with audit_public_bundle_lock:
+                        audit_public_bundle_box.clear()
+                        audit_public_bundle_box.update(pub_b)
                     audit_x509_store.register_domain_root_pem(
                         "org-audit.io", str(pub_b["x509_root_pem"])
                     )
@@ -1522,7 +1397,9 @@ def main() -> None:
                     if (cur_exp - time.time()) <= 0.5 * max(1.0, cur_exp - cur_iat):
                         try:
                             new_leaf, n_iat, n_exp, new_b = _issue_or_renew_audit_tls()
-                            audit_public_bundle_box.update(new_b)
+                            with audit_public_bundle_lock:
+                                audit_public_bundle_box.clear()
+                                audit_public_bundle_box.update(new_b)
                             audit_x509_store.register_domain_root_pem(
                                 "org-audit.io", str(new_b["x509_root_pem"])
                             )
@@ -1538,9 +1415,10 @@ def main() -> None:
             )
             tls_renew_thread.start()
 
-        own_audit_anchor = (
-            str(audit_public_bundle_box.get("trust_anchor") or "") or None
-        )
+        with audit_public_bundle_lock:
+            own_audit_anchor = (
+                str(audit_public_bundle_box.get("trust_anchor") or "") or None
+            )
         seed_store = _build_env_seed_store() if use_id_addr else None
         desc_store = (
             _build_env_descriptor_store(
@@ -1569,6 +1447,10 @@ def main() -> None:
             syncer.sync_all(require_all=False)
         syncer.start_background_refresh(interval_sec=2.0)
 
+        def _get_audit_public_bundle() -> Dict[str, Any]:
+            with audit_public_bundle_lock:
+                return dict(audit_public_bundle_box)
+
         svc = AuditCollectorService(
             trust_resolver=syncer.trust_resolver,
             host="0.0.0.0",
@@ -1579,7 +1461,7 @@ def main() -> None:
                 else None
             ),
             public_bundle_provider=(
-                (lambda: dict(audit_public_bundle_box))
+                _get_audit_public_bundle
                 if audit_mtls_bundle is not None
                 else None
             ),
@@ -2141,10 +2023,20 @@ def main() -> None:
                 issuer_aliases_provider=_federated_issuer_aliases,
                 default_user_domain=identity.trust_domain,
                 single_entity_issuers=False,
+                issuer_to_domain={
+                    f"http://alpha-oidc.lct.local/realms/{oauth_realm_sc}": "org-alpha.io",
+                    f"http://beta-oidc.lct.local/realms/{oauth_realm_sc}": "org-beta.io",
+                    f"http://payment-oidc.lct.local/realms/{oauth_realm_sc}": "org-payment.io",
+                    f"http://pay-oidc.lct.local/realms/{oauth_realm_sc}": "org-payment.io",
+                    f"http://alpha-sts.lineage-alpha.svc.cluster.local:8095/realms/{oauth_realm_sc}": "org-alpha.io",
+                    f"http://beta-sts.lineage-beta.svc.cluster.local:8095/realms/{oauth_realm_sc}": "org-beta.io",
+                    f"http://payment-sts.lineage-pay.svc.cluster.local:8095/realms/{oauth_realm_sc}": "org-payment.io",
+                },
             )
             oauth_ex_cli = OAuthTokenExchangeClient(
                 realm=oauth_realm_sc,
                 client_secrets=sc_client_secrets,
+                credentials_file=oauth_creds_file or None,
             )
 
         raw_scanner_spiffes_sc = [

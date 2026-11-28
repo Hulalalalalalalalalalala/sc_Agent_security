@@ -689,41 +689,65 @@ class Milestone3A2AFederationMTLSTests(unittest.TestCase):
                     f"{flight_branch_prefix}/SettlementC", trust_domain="org-alpha.io"
                 )
             )
-            st_air_rev, air_rev_res = conv_sc._outbound_http._dispatcher(  # noqa: SLF001
-                HTTPRequestContext(
-                    method="POST",
-                    raw_path="/v1/proxy/call",
-                    headers={"X-LCT-Loopback-Auth": conv_sc.loopback_secret},
-                    body=b'{"action":"call_tool","use_converged_multiparent":true,"task_id":"task-m3-cancel-cascade","sub":"user:alice@org-alpha.io","target_url":"'
-                    + f"{pay_sc.inbound_url}/mcp".encode("ascii")
-                    + b'","payload":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute_settlement","arguments":{"target":"airline-escrow","amount":580.0,"city":"Tokyo","reference_id":"FLT-1"}}}}',
-                    server_host="127.0.0.1",
-                    server_port=conv_sc._outbound_http.port,
-                )
-            )[:2]
-            self.assertEqual(st_air_rev, 403)
-            self.assertEqual(
-                air_rev_res["upstream_body"]["error"],
-                "REVOKED_DEPENDENCY_INSUFFICIENT_SURVIVING_PATHS",
+            conv_mpt, _ = conv_sc.convergence_inbox.assemble_multiparent_token(
+                holder_identity=conv_sc.identity,
+                task_id="task-m3-cancel-cascade",
+                sub="user:alice@org-alpha.io",
             )
+            conv_req_ctx = conv_sc.active_requests.register(
+                compact_token=conv_mpt.encode_compact(),
+                parsed_token=conv_mpt,
+                verification=conv_sc.verifier.verify_request(
+                    compact_token=conv_mpt.encode_compact(),
+                    dpop_proof=None,
+                    htm="POST",
+                    htu=f"{conv_sc.inbound_url}/a2a",
+                    require_dpop=False,
+                    check_invocation_lattice=False,
+                ),
+            )
+            try:
+                st_air_rev, air_rev_res = conv_sc._outbound_http._dispatcher(  # noqa: SLF001
+                    HTTPRequestContext(
+                        method="POST",
+                        raw_path="/v1/proxy/call",
+                        headers={"X-LCT-Loopback-Auth": conv_sc.loopback_secret},
+                        body=b'{"action":"call_tool","use_converged_multiparent":true,"request_id":"'
+                        + conv_req_ctx.request_id.encode("ascii")
+                        + b'","task_id":"task-m3-cancel-cascade","sub":"user:alice@org-alpha.io","target_url":"'
+                        + f"{pay_sc.inbound_url}/mcp".encode("ascii")
+                        + b'","payload":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute_settlement","arguments":{"target":"airline-escrow","amount":580.0,"city":"Tokyo","reference_id":"FLT-1"}}}}',
+                        server_host="127.0.0.1",
+                        server_port=conv_sc._outbound_http.port,
+                    )
+                )[:2]
+                self.assertEqual(st_air_rev, 403)
+                self.assertEqual(
+                    air_rev_res["upstream_body"]["error"],
+                    "REVOKED_DEPENDENCY_INSUFFICIENT_SURVIVING_PATHS",
+                )
 
-            st_htl_deg, htl_deg_res = conv_sc._outbound_http._dispatcher(  # noqa: SLF001
-                HTTPRequestContext(
-                    method="POST",
-                    raw_path="/v1/proxy/call",
-                    headers={"X-LCT-Loopback-Auth": conv_sc.loopback_secret},
-                    body=b'{"action":"call_tool","use_converged_multiparent":true,"task_id":"task-m3-cancel-cascade","sub":"user:alice@org-alpha.io","target_url":"'
-                    + f"{pay_sc.inbound_url}/mcp".encode("ascii")
-                    + b'","payload":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_settlement","arguments":{"target":"hotel-escrow","amount":360.0,"city":"Tokyo","reference_id":"HTL-1"}}}}',
-                    server_host="127.0.0.1",
-                    server_port=conv_sc._outbound_http.port,
+                st_htl_deg, htl_deg_res = conv_sc._outbound_http._dispatcher(  # noqa: SLF001
+                    HTTPRequestContext(
+                        method="POST",
+                        raw_path="/v1/proxy/call",
+                        headers={"X-LCT-Loopback-Auth": conv_sc.loopback_secret},
+                        body=b'{"action":"call_tool","use_converged_multiparent":true,"request_id":"'
+                        + conv_req_ctx.request_id.encode("ascii")
+                        + b'","task_id":"task-m3-cancel-cascade","sub":"user:alice@org-alpha.io","target_url":"'
+                        + f"{pay_sc.inbound_url}/mcp".encode("ascii")
+                        + b'","payload":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_settlement","arguments":{"target":"hotel-escrow","amount":360.0,"city":"Tokyo","reference_id":"HTL-1"}}}}',
+                        server_host="127.0.0.1",
+                        server_port=conv_sc._outbound_http.port,
+                    )
+                )[:2]
+                self.assertEqual(st_htl_deg, 200)
+                self.assertEqual(
+                    htl_deg_res["upstream_body"]["result"]["data"]["lineage_decision"],
+                    "ALLOW_DEGRADED_DAG",
                 )
-            )[:2]
-            self.assertEqual(st_htl_deg, 200)
-            self.assertEqual(
-                htl_deg_res["upstream_body"]["result"]["data"]["lineage_decision"],
-                "ALLOW_DEGRADED_DAG",
-            )
+            finally:
+                conv_sc.active_requests.release(conv_req_ctx.request_id)
 
             # --- F. Verify 100% CausalChainAuditor Reconstruction across All Streams ---
             aud_cli = AuditCollectorClient(audit_url, signer=gw_id)

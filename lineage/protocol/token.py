@@ -40,8 +40,8 @@ from lineage.identity.spiffe import IdentityError, SpiffeId, TrustDomainCA, Work
 from lineage.identity.trust_bundle import TrustBundleResolver
 from lineage.protocol.lattice import LatticeError, PermissionLattice
 
-_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
-_EPOCH_SUFFIX_RE = re.compile(r"-e[0-9]+$")
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}\Z")
+_EPOCH_SUFFIX_RE = re.compile(r"-e[0-9]+\Z")
 
 LCT_WIRE_PREFIX = "lct1."
 LCT_MP_WIRE_PREFIX = "lctmp1."
@@ -81,7 +81,7 @@ def compute_branch_idempotency_key(task_id: str, logical_branch_id: str) -> str:
     normalized_branch = _EPOCH_SUFFIX_RE.sub("", raw_branch)
     if not normalized_branch:
         raise TokenError("logical_branch_id cannot be only an epoch suffix")
-    return sha256_hex(f"{clean_task}:{normalized_branch}".encode("utf-8"))
+    return sha256_hex(canonical_json_bytes([clean_task, normalized_branch]))
 
 
 def validate_clean_endpoint_url(url: str, field_name: str = "return_endpoint") -> str:
@@ -111,16 +111,23 @@ def validate_clean_endpoint_url(url: str, field_name: str = "return_endpoint") -
 
 
 def validate_principal_domain_consistency(sub: str, issuer_trust_domain: str) -> str:
-    """Enforce that if `sub` specifies a domain (`...@<domain>`), it matches `issuer_trust_domain`."""
-    clean_sub = str(sub).strip()
-    if not clean_sub:
-        raise TokenError("Principal 'sub' must be non-empty")
-    if "@" in clean_sub:
-        sub_domain = clean_sub.rsplit("@", 1)[1].strip()
-        if sub_domain != issuer_trust_domain:
-            raise TokenError(
-                f"Principal home-domain mismatch: sub {clean_sub!r} cannot be rooted by {issuer_trust_domain!r}"
-            )
+    """Enforce that `sub` is domain-qualified (`<local>@<domain>`) and matches `issuer_trust_domain`."""
+    if not isinstance(sub, str) or not sub:
+        raise TokenError("Principal 'sub' must be a non-empty string")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in sub):
+        raise TokenError("Principal 'sub' must not contain whitespace or control characters")
+    clean_sub = sub
+    if "@" not in clean_sub:
+        raise TokenError(
+            f"Unqualified principal 'sub' {clean_sub!r} forbidden: must include '@<trust_domain>'"
+        )
+    local_part, sub_domain = clean_sub.rsplit("@", 1)
+    if not local_part.strip() or not sub_domain.strip():
+        raise TokenError(f"Malformed domain-qualified principal 'sub': {clean_sub!r}")
+    if sub_domain.strip() != issuer_trust_domain:
+        raise TokenError(
+            f"Principal home-domain mismatch: sub {clean_sub!r} cannot be rooted by {issuer_trust_domain!r}"
+        )
     return clean_sub
 
 
@@ -580,6 +587,7 @@ class LineageToken:
             else None
         )
 
+        iss_kp, iss_svid, iss_jwk, _ = issuer_identity.snapshot()
         provisional = AttenuationBlock(
             block_type="ATTENUATION",
             jti=f"hop-{uuid.uuid4().hex}",
@@ -590,8 +598,8 @@ class LineageToken:
             lineage_path=new_lineage_path,
             epoch=next_epoch,
             issuer_spiffe_id=issuer_identity.spiffe_id,
-            issuer_jwk=issuer_identity.public_jwk(),
-            issuer_svid=issuer_identity.workload_svid,
+            issuer_jwk=iss_jwk,
+            issuer_svid=iss_svid,
             issuer_return_endpoint=norm_ret_ep,
             delegate_spiffe_id=delegate_spiffe.uri,
             cnf_jkt=delegate_jkt,
@@ -603,7 +611,7 @@ class LineageToken:
         )
         sig = jws_sign_compact(
             payload=provisional.core_claims(),
-            keypair=issuer_identity.keypair,
+            keypair=iss_kp,
             typ="lct-hop+jwt",
         )
         signed_hop = AttenuationBlock(**{**provisional.__dict__, "jws_signature": sig})
@@ -781,6 +789,7 @@ class MultiParentToken:
         seen_paths: Set[str] = set()
         seen_hashes: Set[str] = set()
 
+        holder_kp, holder_svid, holder_jwk, holder_jkt = holder_identity.snapshot()
         for chain in chains_list:
             if chain.task_id != task_id:
                 raise TokenError(
@@ -794,7 +803,7 @@ class MultiParentToken:
                 raise TokenError(
                     f"Parent chain holder {chain.holder_spiffe_id!r} != convergence holder {holder_identity.spiffe_id!r}"
                 )
-            if chain.holder_cnf_jkt != holder_identity.jkt:
+            if chain.holder_cnf_jkt != holder_jkt:
                 raise TokenError("Parent chain cnf_jkt does not match convergence holder jkt")
 
             if chain.leaf_block_hash in seen_hashes:
@@ -813,17 +822,17 @@ class MultiParentToken:
             task_id=task_id,
             sub=sub,
             holder_spiffe_id=holder_identity.spiffe_id,
-            holder_cnf_jkt=holder_identity.jkt,
+            holder_cnf_jkt=holder_jkt,
             signer_spiffe_id=holder_identity.spiffe_id,
-            signer_jwk=holder_identity.public_jwk(),
-            signer_svid=holder_identity.workload_svid,
+            signer_jwk=holder_jwk,
+            signer_svid=holder_svid,
             parent_chains=tuple(deduped),
             created_at=ts,
             jws_signature="",
         )
         sig = jws_sign_compact(
             payload=provisional.core_claims(),
-            keypair=holder_identity.keypair,
+            keypair=holder_kp,
             typ="lct-multiparent+jwt",
         )
         return cls(**{**provisional.__dict__, "jws_signature": sig})
@@ -875,6 +884,7 @@ class MultiParentToken:
                 "Requested downstream permissions have empty intersection with all parent chains"
             )
 
+        iss_kp, iss_svid, iss_jwk, _ = issuer_identity.snapshot()
         delegate_spiffe = SpiffeId.parse(delegate_spiffe_id)
         ts = require_finite_timestamp(time.time() if now is None else now, "created_at")
         provisional = MultiParentToken(
@@ -884,15 +894,15 @@ class MultiParentToken:
             holder_spiffe_id=delegate_spiffe.uri,
             holder_cnf_jkt=delegate_jkt,
             signer_spiffe_id=issuer_identity.spiffe_id,
-            signer_jwk=issuer_identity.public_jwk(),
-            signer_svid=issuer_identity.workload_svid,
+            signer_jwk=iss_jwk,
+            signer_svid=iss_svid,
             parent_chains=tuple(attenuated_chains),
             created_at=ts,
             jws_signature="",
         )
         sig = jws_sign_compact(
             payload=provisional.core_claims(),
-            keypair=issuer_identity.keypair,
+            keypair=iss_kp,
             typ="lct-multiparent+jwt",
         )
         return MultiParentToken(**{**provisional.__dict__, "jws_signature": sig})
@@ -1320,7 +1330,7 @@ def mint_continuation_root_token(
             tools=prior_permissions.tools,
             methods=prior_permissions.methods,
             max_amount=rem_amt if orig_amt is not None else None,
-            numeric_bounds={k: list(v) for k, v in dict(prior_permissions.numeric_bounds).items()},
+            numeric_bounds=dict(prior_permissions.numeric_bounds),
             allowed_scopes=prior_permissions.allowed_scopes,
             allowed_targets=prior_permissions.allowed_targets,
             param_whitelist={k: sorted(v) for k, v in dict(prior_permissions.param_whitelist).items()},
@@ -1330,22 +1340,46 @@ def mint_continuation_root_token(
         if viol is not None:
             raise ContinuationBudgetError(f"Continuation escalates beyond remaining lattice: {viol}")
 
-    base_tok = mint_root_token(
-        authority_ca=authority_ca,
-        task_id=checkpoint.task_id,
-        sub=clean_sub,
-        sender_jkt=sender_jkt,
-        first_hop_spiffe_id=first_hop_spiffe_id,
-        first_hop_jkt=first_hop_jkt,
-        permissions=permissions,
-        max_depth=max_depth,
-        hop_segment=hop_segment,
-        first_hop_public_jwk=first_hop_public_jwk,
-        first_hop_return_endpoint=first_hop_return_endpoint,
-        extra_ancestor_keys=extra_ancestor_keys,
-        ttl_seconds=ttl_seconds,
-        now=now,
+    valid_task = validate_segment(checkpoint.task_id, "task_id")
+    delegate_spiffe = SpiffeId.parse(first_hop_spiffe_id)
+    seg = validate_segment(
+        hop_segment if hop_segment else delegate_spiffe.default_hop_segment,
+        "hop_segment",
     )
+    if isinstance(max_depth, bool) or max_depth < 1 or max_depth > 32:
+        raise TokenError(f"max_depth must be in [1, 32], got {max_depth!r}")
+
+    ancestors: Dict[str, Dict[str, Any]] = {}
+    if extra_ancestor_keys:
+        for aid, info in extra_ancestor_keys.items():
+            SpiffeId.parse(aid)
+            jkt_val = compute_jwk_thumbprint(info["public_jwk"])
+            raw_ep = info.get("return_endpoint")
+            ancestors[aid] = {
+                "jkt": jkt_val,
+                "public_jwk": dict(info["public_jwk"]),
+                "return_endpoint": validate_clean_endpoint_url(
+                    str(raw_ep), f"extra_ancestor_keys[{aid}].return_endpoint"
+                )
+                if raw_ep is not None and str(raw_ep) != ""
+                else None,
+            }
+    if first_hop_public_jwk is not None:
+        calc_jkt = compute_jwk_thumbprint(first_hop_public_jwk)
+        if calc_jkt != first_hop_jkt:
+            raise TokenError("first_hop_public_jwk thumbprint does not match first_hop_jkt")
+        ancestors[delegate_spiffe.uri] = {
+            "jkt": calc_jkt,
+            "public_jwk": dict(first_hop_public_jwk),
+            "return_endpoint": validate_clean_endpoint_url(
+                first_hop_return_endpoint, "first_hop_return_endpoint"
+            )
+            if first_hop_return_endpoint is not None and str(first_hop_return_endpoint) != ""
+            else None,
+        }
+
+    ts = require_finite_timestamp(time.time() if now is None else now, "now")
+    exp = ts + require_finite_timestamp(ttl_seconds, "ttl_seconds")
     consumed_meta = {
         "consumed_amount": float(checkpoint.consumed_amount),
         "consumed_calls": int(checkpoint.consumed_calls),
@@ -1353,13 +1387,28 @@ def mint_continuation_root_token(
         "remaining_branches": list(checkpoint.remaining_branches),
     }
     cont_provisional = RootBlock(
-        **{
-            **base_tok.root.__dict__,
-            "resumes_checkpoint_id": checkpoint.checkpoint_id,
-            "prior_root_block_hash": checkpoint.prior_root_block_hash,
-            "consumed_before_resume": consumed_meta,
-            "jws_signature": "",
-        }
+        version="LCT/1.0",
+        block_type="ROOT",
+        jti=f"root-{uuid.uuid4().hex}",
+        task_id=valid_task,
+        sub=clean_sub,
+        issuer_spiffe_id=authority_ca.root_authority_spiffe_id,
+        issuer_trust_domain=authority_ca.trust_domain,
+        sender_jkt=sender_jkt,
+        delegate_spiffe_id=delegate_spiffe.uri,
+        cnf_jkt=first_hop_jkt,
+        hop_segment=seg,
+        lineage_path=f"/{valid_task}/{seg}",
+        max_depth=int(max_depth),
+        epoch=0,
+        permissions=permissions,
+        ancestor_keys=ancestors,
+        iat=ts,
+        exp=exp,
+        jws_signature="",
+        resumes_checkpoint_id=checkpoint.checkpoint_id,
+        prior_root_block_hash=checkpoint.prior_root_block_hash,
+        consumed_before_resume=consumed_meta,
     )
     cont_sig = jws_sign_compact(
         payload=cont_provisional.core_claims(),
@@ -1451,12 +1500,13 @@ class CoAuthorizedToken:
             raise TokenError(
                 "CoAuthorizedToken requires two distinct principals (requester_sub != owner_sub)"
             )
+        holder_kp, holder_svid, holder_jwk, holder_jkt = holder_identity.snapshot()
         for label, ch in (("requester_chain", requester_chain), ("owner_consent_chain", owner_consent_chain)):
             if ch.holder_spiffe_id != holder_identity.spiffe_id:
                 raise TokenError(
                     f"{label} holder {ch.holder_spiffe_id!r} != assembling holder {holder_identity.spiffe_id!r}"
                 )
-            if ch.holder_cnf_jkt != holder_identity.jkt:
+            if ch.holder_cnf_jkt != holder_jkt:
                 raise TokenError(f"{label} cnf_jkt does not match assembling holder jkt")
 
         intersected = requester_chain.leaf_permissions.intersect(
@@ -1475,10 +1525,10 @@ class CoAuthorizedToken:
             owner_sub=owner_consent_chain.sub,
             co_authorized_principals=(requester_chain.sub, owner_consent_chain.sub),
             holder_spiffe_id=holder_identity.spiffe_id,
-            holder_cnf_jkt=holder_identity.jkt,
+            holder_cnf_jkt=holder_jkt,
             signer_spiffe_id=holder_identity.spiffe_id,
-            signer_jwk=holder_identity.public_jwk(),
-            signer_svid=holder_identity.workload_svid,
+            signer_jwk=holder_jwk,
+            signer_svid=holder_svid,
             requester_chain=requester_chain,
             owner_consent_chain=owner_consent_chain,
             created_at=ts,
@@ -1486,7 +1536,7 @@ class CoAuthorizedToken:
         )
         sig = jws_sign_compact(
             payload=provisional.core_claims(),
-            keypair=holder_identity.keypair,
+            keypair=holder_kp,
             typ="lct-coauth+jwt",
         )
         return cls(**{**provisional.__dict__, "jws_signature": sig})
@@ -1534,6 +1584,7 @@ class CoAuthorizedToken:
             issuer_return_endpoint=issuer_return_endpoint,
             now=now,
         )
+        iss_kp, iss_svid, iss_jwk, _ = issuer_identity.snapshot()
         delegate_spiffe = SpiffeId.parse(delegate_spiffe_id)
         ts = require_finite_timestamp(time.time() if now is None else now, "created_at")
         provisional = CoAuthorizedToken(
@@ -1545,8 +1596,8 @@ class CoAuthorizedToken:
             holder_spiffe_id=delegate_spiffe.uri,
             holder_cnf_jkt=delegate_jkt,
             signer_spiffe_id=issuer_identity.spiffe_id,
-            signer_jwk=issuer_identity.public_jwk(),
-            signer_svid=issuer_identity.workload_svid,
+            signer_jwk=iss_jwk,
+            signer_svid=iss_svid,
             requester_chain=req_child,
             owner_consent_chain=own_child,
             created_at=ts,
@@ -1554,7 +1605,7 @@ class CoAuthorizedToken:
         )
         sig = jws_sign_compact(
             payload=provisional.core_claims(),
-            keypair=issuer_identity.keypair,
+            keypair=iss_kp,
             typ="lct-coauth+jwt",
         )
         return CoAuthorizedToken(**{**provisional.__dict__, "jws_signature": sig})

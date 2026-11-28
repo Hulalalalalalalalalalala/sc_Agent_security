@@ -14,6 +14,7 @@ Architecture per node:
 from __future__ import annotations
 
 import hmac
+import json
 import math
 import os
 import secrets
@@ -237,6 +238,10 @@ def _resolve_target_peer_ip(target_url: str) -> Optional[str]:
     return None
 
 
+class _AmbiguousA2AToolPayloadError(ValueError):
+    """Raised when an inbound A2A payload declares multiple or conflicting tool fields."""
+
+
 class LineageSidecar:
     """Dual-listener HTTP Sidecar enforcing LCT governance on inbound & outbound traffic."""
 
@@ -246,7 +251,7 @@ class LineageSidecar:
         trust_resolver: TrustBundleResolver,
         app_upstream_url: str,
         loopback_secret: str,
-        mode: VerificationMode = VerificationMode.ADAPTIVE_RISK_ANCHORED,
+        mode: Optional[VerificationMode] = None,
         revocation_replica: Optional[RevocationReplicaClient] = None,
         directory_client: Optional[AgentDirectoryClient] = None,
         audit_emitter: Optional[AuditStreamEmitter] = None,
@@ -346,11 +351,20 @@ class LineageSidecar:
             else None
         )
 
+        eff_vmode = (
+            mode
+            if mode is not None
+            else (
+                VerificationMode.ADAPTIVE_RISK_ANCHORED
+                if revocation_replica is not None
+                else VerificationMode.LOCAL_FULL_CHAIN
+            )
+        )
         self.verifier = LeafVerifier(
             self_spiffe_id=identity.spiffe_id,
             self_jkt=identity.jkt,
             trust_resolver=trust_resolver,
-            mode=mode,
+            mode=eff_vmode,
             revocation_replica=revocation_replica,
             risk_classifier=risk_classifier,
             fail_closed_on_high_risk=fail_closed_on_high_risk,
@@ -372,6 +386,7 @@ class LineageSidecar:
         self._issued_consent_tokens: "OrderedDict[Tuple[str, str], str]" = OrderedDict()
         self._peer_consent_wallet: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._cohort_digest_wallet: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._inbound_oidc_grant_wallet: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._cached_replay_tokens: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
         self._inbound_http = ManagedHTTPService(
@@ -471,10 +486,20 @@ class LineageSidecar:
     ) -> List[Dict[str, Any]]:
         return self._direct_results.get(task_id, expected_sub=expected_sub)
 
+    @staticmethod
+    def _extract_single_dict_tool(src: Mapping[str, Any], label: str) -> Optional[str]:
+        priv = str(src.get("private_tool") or "").strip() if src.get("private_tool") is not None else ""
+        pub = str(src.get("tool") or "").strip() if src.get("tool") is not None else ""
+        if priv and pub and priv != pub:
+            raise _AmbiguousA2AToolPayloadError(
+                f"Conflicting private_tool={priv!r} vs tool={pub!r} in {label}"
+            )
+        return priv or pub or None
+
     def _extract_inbound_tool_and_args(
         self, norm_path: str, body_json: Any
     ) -> Tuple[Optional[str], Optional[Mapping[str, Any]], bool]:
-        """Extract canonical `(tool_name, tool_args, is_mcp_route)` across MCP, top-level A2A, and A2A v1.0 JSON-RPC."""
+        """Extract canonical `(tool_name, tool_args, is_mcp_route)` with zero parser differential."""
         is_mcp_route = self.is_tool_server or norm_path == "/mcp"
         if is_mcp_route:
             if isinstance(body_json, Mapping):
@@ -492,39 +517,60 @@ class LineageSidecar:
         if not isinstance(body_json, Mapping):
             return None, None, False
 
-        cand_priv = body_json.get("private_tool") or body_json.get("tool")
-        cand_args: Optional[Mapping[str, Any]] = (
-            body_json.get("arguments")
-            if isinstance(body_json.get("arguments"), Mapping)
-            else body_json
-        )
-        if not cand_priv and isinstance(body_json.get("params"), Mapping):
+        tool_declarations: List[Tuple[str, str]] = []
+        top_tool = self._extract_single_dict_tool(body_json, "top-level")
+        if top_tool:
+            tool_declarations.append(("top-level", top_tool))
+
+        merged_a2a: Dict[str, Any] = {}
+        has_a2a_envelope = isinstance(body_json.get("params"), Mapping)
+        if has_a2a_envelope:
             params_obj = body_json["params"]
             cfg_obj = params_obj.get("configuration")
             if isinstance(cfg_obj, Mapping):
-                cand_priv = cfg_obj.get("private_tool") or cfg_obj.get("tool")
-                if cand_priv:
-                    cand_args = (
-                        cfg_obj.get("arguments")
-                        if isinstance(cfg_obj.get("arguments"), Mapping)
-                        else cfg_obj
-                    )
-            if not cand_priv:
-                msg_obj = params_obj.get("message")
-                if isinstance(msg_obj, Mapping):
-                    for pt in msg_obj.get("parts") or ():
+                cfg_tool = self._extract_single_dict_tool(cfg_obj, "params.configuration")
+                if cfg_tool:
+                    tool_declarations.append(("params.configuration", cfg_tool))
+                merged_a2a.update(cfg_obj)
+            msg_obj = params_obj.get("message")
+            if isinstance(msg_obj, Mapping):
+                raw_parts = msg_obj.get("parts")
+                if isinstance(raw_parts, (list, tuple)):
+                    for idx_p, pt in enumerate(raw_parts):
                         if isinstance(pt, Mapping) and isinstance(pt.get("data"), Mapping):
                             pt_data = pt["data"]
-                            cand_priv = pt_data.get("private_tool") or pt_data.get("tool")
-                            if cand_priv:
-                                cand_args = (
-                                    pt_data.get("arguments")
-                                    if isinstance(pt_data.get("arguments"), Mapping)
-                                    else pt_data
+                            pt_tool = self._extract_single_dict_tool(
+                                pt_data, f"params.message.parts[{idx_p}].data"
+                            )
+                            if pt_tool:
+                                tool_declarations.append(
+                                    (f"params.message.parts[{idx_p}].data", pt_tool)
                                 )
-                                break
-        clean_tool = str(cand_priv).strip() if cand_priv else None
-        return clean_tool, (cand_args if clean_tool else None), False
+                            merged_a2a.update(pt_data)
+
+        if len(tool_declarations) > 1:
+            raise _AmbiguousA2AToolPayloadError(
+                f"Multiple tool declarations across A2A payload segments are forbidden: {tool_declarations!r}"
+            )
+
+        if not tool_declarations:
+            return None, None, False
+
+        src_label, clean_tool = tool_declarations[0]
+        if src_label == "top-level" and not merged_a2a:
+            cand_args: Optional[Mapping[str, Any]] = (
+                body_json.get("arguments")
+                if isinstance(body_json.get("arguments"), Mapping)
+                else body_json
+            )
+        else:
+            eff_merged = {**dict(body_json), **merged_a2a} if src_label == "top-level" else merged_a2a
+            cand_args = (
+                eff_merged.get("arguments")
+                if isinstance(eff_merged.get("arguments"), Mapping)
+                else eff_merged
+            )
+        return clean_tool, cand_args, False
 
     def _wallet_put(
         self,
@@ -557,23 +603,121 @@ class LineageSidecar:
         key: str,
         now_ts: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Retrieve an opaque wallet entry enforcing TTL expiry and LRU promotion (`move_to_end`)."""
+        """Retrieve an opaque wallet entry enforcing full TTL expiry sweep and LRU promotion."""
         now = float(time.time() if now_ts is None else now_ts)
         with self._state_lock:
-            while wallet:
-                oldest_k, oldest_v = next(iter(wallet.items()))
-                if now - float(oldest_v.get("created_at", 0.0)) > self._wallet_ttl_seconds:
-                    wallet.popitem(last=False)
-                else:
-                    break
+            expired_keys = [
+                k
+                for k, v in wallet.items()
+                if now - float(v.get("created_at", 0.0)) > self._wallet_ttl_seconds
+            ]
+            for ek in expired_keys:
+                wallet.pop(ek, None)
             item = wallet.get(key)
             if item is None:
                 return None
-            if now - float(item.get("created_at", 0.0)) > self._wallet_ttl_seconds:
-                wallet.pop(key, None)
-                return None
             wallet.move_to_end(key)
             return dict(item)
+
+    def _vault_inbound_consent_grants(
+        self,
+        raw_body: bytes,
+        body_json: Any,
+        *,
+        sub: str,
+        task_id: str,
+    ) -> bytes:
+        """Intercept raw `consent_grants` OIDC JWTs at Sidecar ingress and replace with opaque `ogrant-*` handles."""
+        if not raw_body or not isinstance(body_json, Mapping):
+            return raw_body
+
+        def _convert_grant_map(gmap: Mapping[str, Any]) -> Dict[str, str]:
+            handles: Dict[str, str] = {}
+            for peer_key, raw_tok in gmap.items():
+                clean_peer = str(peer_key or "").strip().lower()
+                clean_tok = str(raw_tok or "").strip() if isinstance(raw_tok, str) else ""
+                if not clean_peer or not clean_tok:
+                    continue
+                if clean_tok.startswith("ogrant-"):
+                    handles[clean_peer] = clean_tok
+                    continue
+                hdl = f"ogrant-{secrets.token_hex(12)}"
+                self._wallet_put(
+                    self._inbound_oidc_grant_wallet,
+                    hdl,
+                    {
+                        "requester_sub": sub,
+                        "task_id": task_id,
+                        "peer_name": clean_peer,
+                        "owner_oidc_token": clean_tok,
+                    },
+                )
+                handles[clean_peer] = hdl
+            return handles
+
+        mutated = False
+        rewritten: Dict[str, Any] = dict(body_json)
+        if isinstance(rewritten.get("consent_grants"), Mapping):
+            hdls_top = _convert_grant_map(rewritten.pop("consent_grants"))
+            existing_top = (
+                dict(rewritten["consent_grant_handles"])
+                if isinstance(rewritten.get("consent_grant_handles"), Mapping)
+                else {}
+            )
+            rewritten["consent_grant_handles"] = {**existing_top, **hdls_top}
+            mutated = True
+
+        if isinstance(rewritten.get("params"), Mapping):
+            new_params = dict(rewritten["params"])
+            params_mut = False
+            if isinstance(new_params.get("configuration"), Mapping):
+                new_cfg = dict(new_params["configuration"])
+                if isinstance(new_cfg.get("consent_grants"), Mapping):
+                    hdls_cfg = _convert_grant_map(new_cfg.pop("consent_grants"))
+                    ex_cfg = (
+                        dict(new_cfg["consent_grant_handles"])
+                        if isinstance(new_cfg.get("consent_grant_handles"), Mapping)
+                        else {}
+                    )
+                    new_cfg["consent_grant_handles"] = {**ex_cfg, **hdls_cfg}
+                    new_params["configuration"] = new_cfg
+                    params_mut = True
+            if isinstance(new_params.get("message"), Mapping):
+                new_msg = dict(new_params["message"])
+                if isinstance(new_msg.get("parts"), list):
+                    new_parts = []
+                    parts_mut = False
+                    for pt in new_msg["parts"]:
+                        if (
+                            isinstance(pt, Mapping)
+                            and isinstance(pt.get("data"), Mapping)
+                            and isinstance(pt["data"].get("consent_grants"), Mapping)
+                        ):
+                            new_pt = dict(pt)
+                            new_d = dict(pt["data"])
+                            hdls_pt = _convert_grant_map(new_d.pop("consent_grants"))
+                            ex_pt = (
+                                dict(new_d["consent_grant_handles"])
+                                if isinstance(new_d.get("consent_grant_handles"), Mapping)
+                                else {}
+                            )
+                            new_d["consent_grant_handles"] = {**ex_pt, **hdls_pt}
+                            new_pt["data"] = new_d
+                            new_parts.append(new_pt)
+                            parts_mut = True
+                        else:
+                            new_parts.append(pt)
+                    if parts_mut:
+                        new_msg["parts"] = new_parts
+                        new_params["message"] = new_msg
+                        params_mut = True
+            if params_mut:
+                rewritten["params"] = new_params
+                mutated = True
+
+        if not mutated:
+            return raw_body
+        return json.dumps(rewritten, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     @staticmethod
     def _extract_oidc_home_trust_domain(owner_oidc_jwt: str) -> str:
@@ -642,6 +786,7 @@ class LineageSidecar:
             raw_pw = body.get("param_whitelist")
             perms = PermissionLattice.create(
                 tools=req_tools,
+                max_amount=0.0,
                 numeric_bounds=(dict(raw_nb) if isinstance(raw_nb, Mapping) else None),
                 allowed_targets=(
                     list(raw_at) if isinstance(raw_at, (list, tuple, set, frozenset)) else None
@@ -670,6 +815,7 @@ class LineageSidecar:
                 headers=ca_hdrs,
                 timeout=10.0,
                 trust_env=False,
+                follow_redirects=False,
             )
             ca_out = r_ca.json()
             if r_ca.status_code == 200 and ca_out.get("compact_token") and ca_out.get("lineage_path"):
@@ -854,6 +1000,8 @@ class LineageSidecar:
                     prune_dead_intermediate=True,
                     client_ssl_context=self._client_ssl_ctx,
                     mtls_bundle=self._mtls_bundle,
+                    peer_spiffe_id=req.peer_spiffe_id,
+                    peer_jkt=req.peer_jkt,
                 )
             except ResilienceError as exc:
                 err_str = str(exc)
@@ -868,11 +1016,12 @@ class LineageSidecar:
                         endpoint=auth_htu,
                         detail=err_str,
                     )
-                err_code = (
-                    "INTERMEDIATE_ANCESTOR_ALIVE"
-                    if "INTERMEDIATE_ANCESTOR_ALIVE" in err_str
-                    else "skip_level_rejected"
-                )
+                if "MTLS_CHANNEL_BINDING_MISMATCH" in err_str:
+                    err_code = "MTLS_CHANNEL_BINDING_MISMATCH"
+                elif "INTERMEDIATE_ANCESTOR_ALIVE" in err_str:
+                    err_code = "INTERMEDIATE_ANCESTOR_ALIVE"
+                else:
+                    err_code = "skip_level_rejected"
                 return 403, {"error": err_code, "detail": err_str}, {}
 
             if self._mtls_bundle is not None:
@@ -940,12 +1089,22 @@ class LineageSidecar:
                 {},
             )
 
-        body_json = req.json() if req.body else {}
+        try:
+            body_json = req.json() if req.body else {}
+        except Exception as exc:
+            return 400, {"error": "malformed_json_body", "detail": str(exc)}, {}
 
         # Determine endpoint role & monotonic escalation-only risk hint (`[CRITICAL-01]`, `[CRITICAL-04]`)
-        ext_tool_name, ext_tool_args, is_mcp_route = self._extract_inbound_tool_and_args(
-            norm_path, body_json
-        )
+        try:
+            ext_tool_name, ext_tool_args, is_mcp_route = self._extract_inbound_tool_and_args(
+                norm_path, body_json
+            )
+        except _AmbiguousA2AToolPayloadError as exc:
+            return (
+                400,
+                {"error": "AMBIGUOUS_A2A_TOOL_PAYLOAD", "detail": str(exc)},
+                {},
+            )
         is_direct_result_route = (not is_mcp_route) and norm_path == "/v1/task-result"
         is_agent_delegation_route = (not is_mcp_route) and (not is_direct_result_route)
 
@@ -1232,6 +1391,13 @@ class LineageSidecar:
         if accept_hdr:
             up_headers["Accept"] = accept_hdr
 
+        fwd_body = self._vault_inbound_consent_grants(
+            req.body,
+            body_json,
+            sub=req_ctx.sub,
+            task_id=req_ctx.task_id,
+        )
+
         wants_sse = (
             not is_mcp_route
             and (
@@ -1241,13 +1407,13 @@ class LineageSidecar:
         )
         if wants_sse:
             stream_client = httpx.Client(
-                timeout=self.upstream_timeout, follow_redirects=False
+                timeout=self.upstream_timeout, follow_redirects=False, trust_env=False
             )
             try:
                 stream_ctx = stream_client.stream(
                     method=req.method,
                     url=fwd_url,
-                    content=req.body,
+                    content=fwd_body,
                     headers=up_headers,
                 )
                 up_resp = stream_ctx.__enter__()
@@ -1293,10 +1459,11 @@ class LineageSidecar:
             fwd_resp = httpx.request(
                 method=req.method,
                 url=fwd_url,
-                content=req.body,
+                content=fwd_body,
                 headers=up_headers,
                 timeout=self.upstream_timeout,
                 follow_redirects=False,
+                trust_env=False,
             )
             resp_json = fwd_resp.json()
             out_extra_headers: Dict[str, str] = {}
@@ -1405,10 +1572,20 @@ class LineageSidecar:
                 {},
             )
 
-        body_json = req.json() if req.body else {}
-        ext_oauth_tool, _, is_mcp_route = self._extract_inbound_tool_and_args(
-            norm_path, body_json
-        )
+        try:
+            body_json = req.json() if req.body else {}
+        except Exception as exc:
+            return 400, {"error": "malformed_json_body", "detail": str(exc)}, {}
+        try:
+            ext_oauth_tool, _, is_mcp_route = self._extract_inbound_tool_and_args(
+                norm_path, body_json
+            )
+        except _AmbiguousA2AToolPayloadError as exc:
+            return (
+                400,
+                {"error": "AMBIGUOUS_A2A_TOOL_PAYLOAD", "detail": str(exc)},
+                {},
+            )
         oauth_tool_name = ext_oauth_tool or ""
         required_scopes: List[str] = []
         if is_mcp_route:
@@ -1431,6 +1608,7 @@ class LineageSidecar:
                 bearer_jwt,
                 expected_audience=(self.identity.spiffe_id, own_cid),
                 required_scopes=required_scopes,
+                allow_federated_actor=(eff_mode == "oauth_federated"),
             )
         except Exception as exc:
             err_msg = str(exc)
@@ -1527,7 +1705,9 @@ class LineageSidecar:
             )
         )
         if wants_sse:
-            stream_client = httpx.Client(timeout=self.upstream_timeout, follow_redirects=False)
+            stream_client = httpx.Client(
+                timeout=self.upstream_timeout, follow_redirects=False, trust_env=False
+            )
             try:
                 stream_ctx = stream_client.stream(
                     method=req.method,
@@ -1575,6 +1755,7 @@ class LineageSidecar:
                 headers=up_headers,
                 timeout=self.upstream_timeout,
                 follow_redirects=False,
+                trust_env=False,
             )
             out_hdrs: Dict[str, str] = {}
             if fwd_resp.headers.get("a2a-version"):
@@ -1624,7 +1805,15 @@ class LineageSidecar:
                     return 404, {"error": "mcp_tool_server_not_found", "required_skill": req_skill}, {}
                 eff_spiffe_id = tool_card.spiffe_id
                 eff_trust_domain = tool_card.trust_domain
-                for orig in tool_card.candidate_origins():
+                same_td_oauth = (
+                    bool(eff_trust_domain)
+                    and eff_trust_domain.lower() == self.identity.trust_domain.lower()
+                )
+                ordered_oauth_origins = sorted(
+                    tool_card.candidate_origins(),
+                    key=lambda o: 0 if (same_td_oauth and ".svc.cluster.local" in o.lower()) else 1,
+                )
+                for orig in ordered_oauth_origins:
                     candidate_urls.append(
                         _validate_outbound_target_url(f"{orig.rstrip('/')}{mcp_path}", expected_origin=orig)
                     )
@@ -1642,6 +1831,8 @@ class LineageSidecar:
                         target_audience=eff_spiffe_id or req_skill or "mcp-tool",
                         caller_spiffe_id=self.identity.spiffe_id,
                         caller_workload_svid=self.identity.workload_svid,
+                        caller_identity=self.identity,
+                        prefer_spiffe_assertion=(delegation_mode == "oauth_federated"),
                     )
                     out_bearer = ex_out.access_token
                 except Exception as exc:
@@ -1651,7 +1842,12 @@ class LineageSidecar:
             payload = body.get("payload") or {}
             resp: Optional[httpx.Response] = None
             last_exc: Optional[Exception] = None
-            for target_url in candidate_urls:
+            for idx_o, target_url in enumerate(candidate_urls):
+                eff_to_o = (
+                    httpx.Timeout(connect=2.5, read=timeout_val, write=10.0, pool=5.0)
+                    if idx_o + 1 < len(candidate_urls)
+                    else timeout_val
+                )
                 try:
                     with httpx.Client(
                         verify=self._outbound_verify_kwarg(
@@ -1659,7 +1855,7 @@ class LineageSidecar:
                             expected_trust_domain=eff_trust_domain,
                             expected_spiffe_id=eff_spiffe_id,
                         ),
-                        timeout=timeout_val,
+                        timeout=eff_to_o,
                         follow_redirects=False,
                         trust_env=False,
                     ) as client:
@@ -1748,6 +1944,8 @@ class LineageSidecar:
                     target_audience=delegate_spiffe_id or "agent",
                     caller_spiffe_id=self.identity.spiffe_id,
                     caller_workload_svid=self.identity.workload_svid,
+                    caller_identity=self.identity,
+                    prefer_spiffe_assertion=(delegation_mode == "oauth_federated"),
                 )
             except Exception as exc:
                 return 502, {"error": "oauth_sts_exchange_failed", "detail": str(exc)}, {}
@@ -1812,6 +2010,8 @@ class LineageSidecar:
                                 target_audience=b_card.spiffe_id,
                                 caller_spiffe_id=self.identity.spiffe_id,
                                 caller_workload_svid=self.identity.workload_svid,
+                                caller_identity=self.identity,
+                                prefer_spiffe_assertion=(delegation_mode == "oauth_federated"),
                             )
                             total_sts_exchanges += 1
                             total_sts_rtt_ms = round(total_sts_rtt_ms + ex_b.rtt_ms, 2)
@@ -1916,6 +2116,7 @@ class LineageSidecar:
             os.environ.get("LCT_ENABLE_FAULT_INJECTION", "false").lower() == "true"
         )
         if action == "inspect_inbox":
+            req_id_in = str(body.get("request_id") or "").strip()
             tid = str(body.get("task_id", "")).strip()
             sub_val = str(body.get("sub", "")).strip()
             caller_tid = str(body.get("caller_task_id", tid)).strip()
@@ -1928,7 +2129,38 @@ class LineageSidecar:
                     },
                     {},
                 )
-            if caller_tid != tid and not fault_injection_enabled:
+            if req_id_in:
+                act_in = (
+                    self.oauth_active_requests.get(req_id_in)
+                    if req_id_in.startswith("req-oauth-")
+                    else self.active_requests.get(req_id_in)
+                )
+            else:
+                act_in = self.active_requests.find_matching_context(
+                    caller_tid, sub_val
+                ) or self.oauth_active_requests.find_matching_context(caller_tid, sub_val)
+            if act_in is None:
+                return (
+                    403,
+                    {
+                        "error": "ACTIVE_REQUEST_REQUIRED",
+                        "detail": "inspect_inbox requires an active verified inbound request",
+                    },
+                    {},
+                )
+            if sub_val != act_in.sub or caller_tid != act_in.task_id:
+                return (
+                    403,
+                    {
+                        "error": "REQUEST_CONTEXT_MISMATCH",
+                        "detail": (
+                            f"inspect_inbox context ({caller_tid!r}, {sub_val!r}) mismatches "
+                            f"active request ({act_in.task_id!r}, {act_in.sub!r})"
+                        ),
+                    },
+                    {},
+                )
+            if tid != act_in.task_id and not fault_injection_enabled:
                 return (
                     403,
                     {
@@ -2059,9 +2291,40 @@ class LineageSidecar:
             return 200, {"checkpoint": ckpt.to_dict()}, {}
 
         if action == "request_local_ca_consent":
+            req_id_lc = str(body.get("request_id") or "").strip()
+            hint_tid = str(body.get("task_id") or "").strip()
+            hint_sub = str(body.get("requester_sub") or "").strip()
+            act_lc = (
+                self.active_requests.get(req_id_lc)
+                if req_id_lc
+                else self.active_requests.find_matching_context(hint_tid, hint_sub)
+            )
+            if act_lc is None:
+                return (
+                    403,
+                    {
+                        "error": "ACTIVE_REQUEST_REQUIRED",
+                        "detail": "request_local_ca_consent requires an active verified request_id",
+                    },
+                    {},
+                )
+            req_tid = str(body.get("task_id") or act_lc.task_id).strip()
+            req_sub = str(body.get("requester_sub") or act_lc.sub).strip()
+            if req_tid != act_lc.task_id or req_sub != act_lc.sub:
+                return (
+                    403,
+                    {
+                        "error": "REQUEST_CONTEXT_MISMATCH",
+                        "detail": (
+                            f"request_local_ca_consent ({req_tid!r}, {req_sub!r}) mismatches "
+                            f"active request ({act_lc.task_id!r}, {act_lc.sub!r})"
+                        ),
+                    },
+                    {},
+                )
             return self._handle_local_ca_consent_mint(
-                task_id=str(body.get("task_id") or ""),
-                requester_sub=str(body.get("requester_sub") or ""),
+                task_id=act_lc.task_id,
+                requester_sub=act_lc.sub,
                 body=body,
             )
 
@@ -2263,6 +2526,11 @@ class LineageSidecar:
                     )
                 if d_claims.get("raw_pii_present") is not False or d_claims.get("desensitized") is not True:
                     raise TokenError("Cohort digest failed desensitized / zero-PII attestation")
+                sample_cnt_ver = int(d_claims["sample_count"])
+                if sample_cnt_ver < 25:
+                    raise TokenError(
+                        f"COHORT_K_ANONYMITY_VIOLATION: sample_count={sample_cnt_ver} < 25"
+                    )
                 dig_jti = str(d_claims.get("jti") or "").strip()
                 if not dig_jti or len(dig_jti) > 128:
                     raise TokenError("Missing or malformed jti in cohort digest")
@@ -2282,11 +2550,16 @@ class LineageSidecar:
                     if self._cohort_digest_replay_cache.is_seen(replay_key_d, now=now_d):
                         raise TokenError(f"Replayed cohort digest jti={dig_jti!r}")
             except (CryptoError, IdentityError, TokenError, KeyError, ValueError, TypeError) as exc:
+                err_code_d = (
+                    "COHORT_K_ANONYMITY_VIOLATION"
+                    if "COHORT_K_ANONYMITY_VIOLATION" in str(exc)
+                    else "INVALID_COHORT_DIGEST_SIGNATURE"
+                )
                 return (
                     403,
                     {
                         "valid": False,
-                        "error": "INVALID_COHORT_DIGEST_SIGNATURE",
+                        "error": err_code_d,
                         "detail": str(exc),
                     },
                     {},
@@ -2298,8 +2571,10 @@ class LineageSidecar:
                     "institution_spiffe_id": inst_spiffe,
                     "institution": str(d_claims.get("institution") or ""),
                     "study_id": exp_study_id,
-                    "sample_count": int(d_claims["sample_count"]),
+                    "sample_count": sample_cnt_ver,
                     "event_rate": float(d_claims["event_rate"]),
+                    "dp_epsilon": d_claims.get("dp_epsilon"),
+                    "dp_mechanism": d_claims.get("dp_mechanism"),
                     "digest_jti": dig_jti,
                 },
                 {},
@@ -2426,6 +2701,38 @@ class LineageSidecar:
         if use_converged:
             task_id = str(body["task_id"])
             sub = str(body["sub"])
+            req_id_mp = str(request_id or "").strip()
+            if req_id_mp:
+                act_mp = (
+                    self.oauth_active_requests.get(req_id_mp)
+                    if req_id_mp.startswith("req-oauth-")
+                    else self.active_requests.get(req_id_mp)
+                )
+            else:
+                act_mp = self.active_requests.find_matching_context(
+                    task_id, sub
+                ) or self.oauth_active_requests.find_matching_context(task_id, sub)
+            if act_mp is None:
+                return (
+                    403,
+                    {
+                        "error": "ACTIVE_REQUEST_REQUIRED",
+                        "detail": "use_converged_multiparent requires an active verified request_id",
+                    },
+                    {},
+                )
+            if act_mp.task_id != task_id or act_mp.sub != sub:
+                return (
+                    403,
+                    {
+                        "error": "CONVERGED_REQUEST_CONTEXT_MISMATCH",
+                        "detail": (
+                            f"Converged assembly ({task_id!r}, {sub!r}) mismatches "
+                            f"active request ({act_mp.task_id!r}, {act_mp.sub!r})"
+                        ),
+                    },
+                    {},
+                )
             try:
                 active_tok, converged_payloads = (
                     self.convergence_inbox.assemble_multiparent_token(
@@ -2466,15 +2773,49 @@ class LineageSidecar:
                 return 400, {"error": "co_authorization_requires_single_chain_requester"}, {}
             if self.directory_client is None:
                 return 500, {"error": "directory_client_not_configured"}, {}
+            raw_grant_handle = str(
+                body.get("owner_grant_handle") or body.get("consent_grant_handle") or ""
+            ).strip()
             owner_oidc = str(
                 body.get("owner_oidc_token") or body.get("user_oidc_token") or ""
             ).strip()
+            if not raw_grant_handle and owner_oidc.startswith("ogrant-"):
+                raw_grant_handle = owner_oidc
+                owner_oidc = ""
+            if raw_grant_handle:
+                g_entry = self._wallet_get(self._inbound_oidc_grant_wallet, raw_grant_handle)
+                if g_entry is None:
+                    return (
+                        404,
+                        {
+                            "error": "OIDC_GRANT_HANDLE_NOT_FOUND",
+                            "owner_grant_handle": raw_grant_handle,
+                        },
+                        {},
+                    )
+                if (
+                    g_entry.get("requester_sub") != active_tok.sub
+                    or g_entry.get("task_id") != active_tok.task_id
+                ):
+                    return (
+                        403,
+                        {
+                            "error": "CROSS_TENANT_OR_TASK_CONSENT_DENIED",
+                            "detail": (
+                                f"OIDC grant handle {raw_grant_handle!r} is isolated to "
+                                f"({g_entry.get('requester_sub')!r}, {g_entry.get('task_id')!r}), "
+                                f"denied for ({active_tok.sub!r}, {active_tok.task_id!r})"
+                            ),
+                        },
+                        {},
+                    )
+                owner_oidc = str(g_entry["owner_oidc_token"])
             if not owner_oidc:
                 return (
                     401,
                     {
                         "error": "OWNER_CONSENT_PROOF_REQUIRED",
-                        "detail": "owner_oidc_token is mandatory to request peer owner consent",
+                        "detail": "owner_grant_handle or owner_oidc_token is mandatory to request peer owner consent",
                     },
                     {},
                 )
@@ -2914,14 +3255,24 @@ class LineageSidecar:
             ev_rate_d = float(body.get("event_rate") or 0.0)
             if not study_id_d or not inst_d or sample_cnt_d <= 0:
                 return 400, {"error": "invalid_cohort_digest_request"}, {}
+            if sample_cnt_d < 25:
+                return (
+                    403,
+                    {
+                        "error": "COHORT_K_ANONYMITY_VIOLATION",
+                        "detail": f"Cohort sample_count {sample_cnt_d} < minimum k-anonymity floor 25",
+                    },
+                    {},
+                )
             now_cd = time.time()
             ttl_cd = min(max(float(body.get("ttl_seconds", 300.0)), 5.0), 600.0)
+            snap_kp, snap_svid, snap_jwk, _ = self.identity.snapshot()
             cd_claims: Dict[str, Any] = {
                 "jti": f"cdig-{secrets.token_hex(8)}",
                 "institution_spiffe_id": self.identity.spiffe_id,
                 "institution": inst_d,
-                "issuer_jwk": self.identity.public_jwk(),
-                "issuer_svid": self.identity.workload_svid,
+                "issuer_jwk": snap_jwk,
+                "issuer_svid": snap_svid,
                 "task_id": active_tok.task_id,
                 "study_id": study_id_d,
                 "sample_count": sample_cnt_d,
@@ -2931,9 +3282,18 @@ class LineageSidecar:
                 "iat": now_cd,
                 "exp": now_cd + ttl_cd,
             }
+            if body.get("dp_epsilon") is not None:
+                dp_eps = float(body["dp_epsilon"])
+                if not math.isfinite(dp_eps) or dp_eps <= 0.0:
+                    return 400, {"error": "invalid_dp_epsilon"}, {}
+                cd_claims["dp_epsilon"] = dp_eps
+            if body.get("dp_mechanism") is not None:
+                cd_claims["dp_mechanism"] = str(body["dp_mechanism"]).strip()
+            if body.get("dp_sensitivity") is not None:
+                cd_claims["dp_sensitivity"] = float(body["dp_sensitivity"])
             dig_jws = jws_sign_compact(
                 payload=cd_claims,
-                keypair=self.identity.keypair,
+                keypair=snap_kp,
                 typ="lct-cohort-digest+jwt",
             )
             return (
@@ -3001,7 +3361,15 @@ class LineageSidecar:
                     )
                 eff_spiffe_id = tool_card.spiffe_id
                 eff_trust_domain = tool_card.trust_domain
-                for orig in tool_card.candidate_origins():
+                same_td_lct = (
+                    bool(eff_trust_domain)
+                    and eff_trust_domain.lower() == self.identity.trust_domain.lower()
+                )
+                ordered_lct_origins = sorted(
+                    tool_card.candidate_origins(),
+                    key=lambda o: 0 if (same_td_lct and ".svc.cluster.local" in o.lower()) else 1,
+                )
+                for orig in ordered_lct_origins:
                     candidate_urls.append(
                         _validate_outbound_target_url(
                             f"{orig.rstrip('/')}{mcp_path}",
@@ -3020,6 +3388,22 @@ class LineageSidecar:
                 and isinstance(payload["params"].get("arguments"), Mapping)
                 and "digest_handles" in payload["params"]["arguments"]
             ):
+                target_tool_dh = str(payload["params"].get("name") or "").strip()
+                is_vault_target = req_skill == "mcp.workspace-vault" or (
+                    eff_spiffe_id is not None and eff_spiffe_id.endswith("/sa/assistant-vault")
+                )
+                if target_tool_dh != "federated_cohort_aggregate" or not is_vault_target:
+                    return (
+                        403,
+                        {
+                            "error": "DIGEST_HANDLE_TARGET_FORBIDDEN",
+                            "detail": (
+                                "Opaque digest_handles may ONLY be redeemed on assistant-vault "
+                                f"federated_cohort_aggregate (got tool={target_tool_dh!r}, target={eff_spiffe_id!r})"
+                            ),
+                        },
+                        {},
+                    )
                 raw_dhdls = payload["params"]["arguments"].get("digest_handles")
                 if not isinstance(raw_dhdls, (list, tuple)) or not raw_dhdls:
                     return 400, {"error": "invalid_digest_handles"}, {}
@@ -3926,6 +4310,8 @@ class AgentSidecarNode:
             headers={"X-LCT-Loopback-Auth": self._loopback_secret},
             json=call_json,
             timeout=10.0,
+            trust_env=False,
+            follow_redirects=False,
         )
         return resp.status_code, resp.json()
 
@@ -3937,25 +4323,31 @@ class AgentSidecarNode:
         tool_name: str,
         arguments: Mapping[str, Any],
         method: str = "tools/call",
+        request_id: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """Invoke an MCP tool using the assembled N-to-1 `MultiParentToken` for `(task_id, sub)`."""
+        conv_json: Dict[str, Any] = {
+            "action": "call_tool",
+            "use_converged_multiparent": True,
+            "task_id": task_id,
+            "sub": sub,
+            "target_url": target_mcp_url,
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": {"name": tool_name, "arguments": dict(arguments)},
+            },
+        }
+        if request_id:
+            conv_json["request_id"] = request_id
         resp = httpx.post(
             f"{self.sidecar.outbound_url}/v1/proxy/call",
             headers={"X-LCT-Loopback-Auth": self._loopback_secret},
-            json={
-                "action": "call_tool",
-                "use_converged_multiparent": True,
-                "task_id": task_id,
-                "sub": sub,
-                "target_url": target_mcp_url,
-                "payload": {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": method,
-                    "params": {"name": tool_name, "arguments": dict(arguments)},
-                },
-            },
+            json=conv_json,
             timeout=10.0,
+            trust_env=False,
+            follow_redirects=False,
         )
         return resp.status_code, resp.json()
 
@@ -4001,6 +4393,8 @@ class AgentSidecarNode:
             headers={"X-LCT-Loopback-Auth": self._loopback_secret},
             json=req_body,
             timeout=max(10.0, timeout * 4.0),
+            trust_env=False,
+            follow_redirects=False,
         )
         return resp.status_code, resp.json()
 
@@ -4023,6 +4417,8 @@ class AgentSidecarNode:
                 "timeout": timeout,
             },
             timeout=10.0,
+            trust_env=False,
+            follow_redirects=False,
         )
         return resp.status_code, resp.json()
 

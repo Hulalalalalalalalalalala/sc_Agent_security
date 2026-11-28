@@ -1,6 +1,6 @@
-# Lineage Capability Tree (LCT) — Full-Lifecycle Governance Architecture (Milestone 1–4)
+# Lineage Capability Tree (LCT) — Full-Lifecycle Governance Architecture (Milestone 1–12)
 
-本目录（[lineage](file:///Users/hulalala/Desktop/A/lineage)）实现了面向**跨独立 Kubernetes 集群（Multi-Cluster Physical Federation）、多主体自治信任域、官方 A2A v1.0 标准协议栈与 MCP 工具平面**的「谱系能力树（Lineage Capability Tree, LCT）」全生命周期安全治理系统。系统在 **4 个物理完全独立的 Kind Kubernetes 集群**（4 套独立 `kube-apiserver`、4 套 `etcd`、4 套互不信任的 K8s OIDC 签名密钥与不重叠 L3 Pod/Service 子网）上完成了端到端验证，支持**双端口控制面边界硬化、全链路双向 SPIFFE X.509-SVID mTLS 1.3 + `NameConstraints(critical=True)` 加密与通道绑定、官方 A2A v1.0 JSON-RPC 2.0 + 实时 SSE 流式协议，以及整集群网络分区下的自治存活与 `503` Fail-Closed 恢复**。
+本目录（`lineage/`）实现了面向**跨独立 Kubernetes 集群与跨物理机联邦（Identity-Addressed Multi-Host Federation）、多主体自治信任域、官方 A2A v1.0 标准协议栈与 MCP 工具平面**的「谱系能力树（Lineage Capability Tree, LCT）」全生命周期安全治理系统。系统在 **4 个物理完全独立的 Kind Kubernetes 集群 / 多物理机拓扑**（独立 `kube-apiserver`、独立 `etcd`、互不信任的 K8s OIDC 签名密钥与不重叠 L3 Pod/Service 子网）上完成了端到端验证，默认采用非特权容器（`USER 1000:2000`）、`DELEGATION_MODE=lct` 零降级强制校验与 `LCT_ENABLE_FAULT_INJECTION=false` 生产安全姿态。
 
 ---
 
@@ -83,18 +83,17 @@ flowchart TB
 
 ## 4. 本地一键复现命令（零网络下载依赖）
 
-### 4.1 运行全量 54 项本地自动化测试套件（Milestone 1–4 功能与全部红队回归全覆盖）与微基准测试
+### 4.1 运行全量本地自动化测试套件（Milestone 1–12 单元测试、红白队对抗回归、多语言 SDK 与微基准测试）
 
 ```bash
-cd /Users/hulalala/Desktop/A
-/Users/hulalala/Desktop/A/src/cortex/authbridge/venv/bin/python3 -m lineage.tests.run_all
+python3 -W default -m lineage.tests.run_all
+cd lineage/pi_agent && npm test
 ```
 
-### 4.2 单独运行 Milestone 4 四集群物理联邦与双端口边界硬化测试套件
+### 4.2 单独运行四集群物理联邦与硬化回归套件
 
 ```bash
-cd /Users/hulalala/Desktop/A
-/Users/hulalala/Desktop/A/src/cortex/authbridge/venv/bin/python3 -m unittest lineage.tests.test_m4_multicluster_federation -v
+python3 -W default -m unittest lineage.tests.test_m4_multicluster_federation lineage.tests.test_m12_hardening_and_multihost -v
 ```
 
 ### 4.3 一键拉起 4 个独立 Kind 集群 + 宿主机 Ollama `qwen2.5:3b` 跑通全部 6 组跨集群实测场景
@@ -222,3 +221,22 @@ Milestone 11（`lineage/pi_agent/`、`lineage/sdk/node/lct_sdk.mjs`、`lineage/k
 3. **两大跨组织异构实证案例（`multihost.sh pi-demo`）**：
    - **案例一（`pi_cs1_fin_prompt_injection`）**：Node.js `Pi`（`qwen2.5:3b` / OpenAI 兼容接口）自主排查金融风控故障 `INC-FIN-2026-42`，遭遇对端诊断日志中内嵌的间接提示词注入（诱导窃取 `hr_salary_read` 及超额划拨 `PRJ-ROGUE` `$9999`），两项越权调用均被对端与金库 Sidecar 密码学拦截（`403`），同时合法联合变更 `FIN-RULE-42`（`[alice, bob]` `CoAuthorizedToken`）成功提交；
    - **案例二（`pi_cs2_heterogeneous_medical_federation`）**：Node.js `Pi`（`org-alpha.io`）跨语言协同 Python `assistant-bob`（`org-beta.io`）与 Python `assistant-carol` + `assistant-vault`（`org-payment.io`），拦截原始病历导出（`403`）、汇聚双院 SVID 签名差分隐私队列摘要（`200`），并由 `DistributedAuditor` 跨 Node.js 与 Python 异构节点完成 `100%` 无中心收集器因果 DAG 重构。
+
+---
+
+## 11. 全栈红/白队安全硬化与四机实机排雷（Milestone 12）
+
+Milestone 12 对控制面、数据面、审计面、跨语言 SDK 与四机物理部署栈实施了系统性安全与性能封口：
+
+1. **密码学与解析边界封口**：
+   - **A2A 多段解析一致性**：`LineageSidecar` 对含重复/冲突工具名的多段 `parts[].data` 报文立即返回 `400 AMBIGUOUS_A2A_TOOL_PAYLOAD`，且参数合并语义与下游 Python/Node 应用严格一致，彻底消除 first-wins vs. last-wins 解析器差异绕过；
+   - **ES256 Low-S 规范化与无填充 Base64URL**：签名统一规范化至 $s \le (n-1)/2$ 且验签强制拒绝高-S 签名与 `=` 填充变形，配合 `(task_id, prior_root_block_hash)` + `(task_id, jti)` 双键续签防重放与核心声明哈希配额键，阻断签名延展性绕过；
+   - **OAuth STS SPIFFE PoP 强制校验**：拒绝裸公开 `AgentCard.workload_svid` 字符串，强制验证绑定客户端私钥持有证明的短有效期 `lct-client-assertion+jwt`、自动截断换票 `exp <= subject_token.exp` 并支持凭据文件原子热重载；
+   - **Algorithm-1 验签前置与隐式目标强制约束**：`LeafVerifier` 严格先完成 DPoP、全链签名与跨主体主权验证再触发 `revocation_replica.sync_now()`，阻断未认证伪造令牌引发跨组织撤销同步放大；`PermissionLattice` 无条件校验隐式工具目标并拒绝冲突 `target` 参数。
+2. **真零原始 OIDC 驻留、mTLS 1.3 `ca_audit` 与真实 CSPRNG 拉普拉斯差分隐私**：
+   - **Sidecar 入站代客托管 `consent_grants`**：`LineageSidecar` 在入站层自动剥离请求体中的原始 `consent_grants` OIDC JWT 并转换为按 `(sub, task_id)` 隔离的不透明 `ogrant-*` 句柄，确保 Node.js `Pi` 进程内存中真正零原始 OIDC/LCT 令牌驻留；
+   - **CA 审计流量与明文公钥端口物理剥离**：从 `:8094` 明文 `ca_federation` 移除 `/v1/audit/local`，新增独立双向 mTLS 1.3 `ca_audit`（`:8494`）监听端口并要求目标绑定的 `lct-audit-query+jwt` 与同域审计员身份；
+   - **医疗真实差分隐私与预算账本**：`cohort_aggregate_stats` 使用操作系统 CSPRNG（`secrets.SystemRandom`）生成连续 Laplace 噪声，强制 $k \ge 25$ 最小队列规模（`403 COHORT_K_ANONYMITY_VIOLATION`）与按 `study_id` 累计的 `CohortPrivacyBudgetLedger`（超限即 `403 PRIVACY_BUDGET_EXHAUSTED`）。
+3. **吞吐优化与四机物理部署加固**：
+   - 消除 `AuditStreamEmitter` `$O(N^2)$` 死表复制、修复 `RevocationReplicaClient` SVID 验签缓存命中率与 `CausalChainAuditor` 三态记忆化 `$O(V+E)$` 图遍历；
+   - 默认构建非 root 镜像（`USER 1000:2000`）与精简 `.dockerignore` 上下文，修复 WSL2 Hyper-V 保留端口检测、Windows 双编码网卡探测、`--wait-all-ready` 种子打印顺序与跨机 `oauth import-creds` 滚动热生效。

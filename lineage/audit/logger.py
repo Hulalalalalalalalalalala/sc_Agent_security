@@ -20,6 +20,7 @@ from lineage.common.crypto import (
     jws_verify_compact,
     redact_sensitive,
     require_finite_timestamp,
+    sha256_b64url,
     sha256_canonical_b64url,
 )
 from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
@@ -31,14 +32,38 @@ from lineage.identity.spiffe import (
 )
 from lineage.identity.trust_bundle import TrustBundleResolver
 
-_DEFAULT_AUTHORIZED_AUDITOR_PATHS: FrozenSet[str] = frozenset(
+_DEFAULT_AUTHORIZED_AUDITOR_PRINCIPALS: FrozenSet[Tuple[str, str]] = frozenset(
     {
-        "/ns/sys/sa/audit-collector",
-        "/ns/sys/sa/auditor",
-        "/ns/entry/sa/test-driver",
-        "/ns/lineage-alpha/sa/e2e-user-gateway",
+        ("org-audit.io", "/ns/lineage-audit/sa/audit-collector"),
+        ("org-audit.io", "/ns/sys/sa/audit-collector"),
+        ("org-audit.io", "/ns/sys/sa/auditor"),
+        ("org-alpha.io", "/ns/sys/sa/auditor"),
+        ("org-alpha.io", "/ns/entry/sa/test-driver"),
+        ("org-alpha.io", "/ns/lineage-alpha/sa/e2e-user-gateway"),
     }
 )
+
+
+def _is_default_authorized_auditor(parsed: SpiffeId) -> bool:
+    if (parsed.trust_domain, parsed.path) in _DEFAULT_AUTHORIZED_AUDITOR_PRINCIPALS:
+        return True
+    if parsed.trust_domain == "org-audit.io" and parsed.path.startswith("/ns/audit/sa/"):
+        return True
+    return False
+
+
+def _sanitize_receipt_payload(raw_receipt: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Strip raw wire tokens & business payloads from `receipt_payload`, preserving SVIDs/signatures & SHA-256 commitments."""
+    if raw_receipt is None:
+        return None
+    cleaned = dict(raw_receipt)
+    raw_tok = cleaned.pop("compact_lineage_token", None)
+    if isinstance(raw_tok, str) and raw_tok and not cleaned.get("token_sha256"):
+        cleaned["token_sha256"] = sha256_b64url(raw_tok.encode("ascii", errors="replace"))
+    raw_res = cleaned.pop("result_payload", None)
+    if isinstance(raw_res, Mapping) and not cleaned.get("result_sha256"):
+        cleaned["result_sha256"] = sha256_canonical_b64url(dict(raw_res))
+    return cleaned
 
 
 class AuditEventType(str, enum.Enum):
@@ -186,7 +211,7 @@ class LocalAuditStore:
         self._allow_task_participant_query = bool(allow_task_participant_query)
         self._lock = threading.Lock()
         self._entries: Deque[AuditEntry] = deque()
-        self._by_task: Dict[str, List[AuditEntry]] = {}
+        self._by_task: Dict[str, Deque[AuditEntry]] = {}
         self._stream_last_seq_hash: "OrderedDict[str, Tuple[int, str]]" = OrderedDict()
         self._query_replay_lock = threading.Lock()
         self._seen_query_jtis: "OrderedDict[str, float]" = OrderedDict()
@@ -209,17 +234,24 @@ class LocalAuditStore:
 
             while len(self._entries) >= self.max_entries:
                 evicted = self._entries.popleft()
-                t_list = self._by_task.get(evicted.task_id)
-                if t_list:
-                    try:
-                        t_list.remove(evicted)
-                    except ValueError:
-                        pass
-                    if not t_list:
+                t_deq = self._by_task.get(evicted.task_id)
+                if t_deq:
+                    if t_deq[0] is evicted:
+                        t_deq.popleft()
+                    else:
+                        try:
+                            t_deq.remove(evicted)
+                        except ValueError:
+                            pass
+                    if not t_deq:
                         self._by_task.pop(evicted.task_id, None)
 
             self._entries.append(entry)
-            self._by_task.setdefault(entry.task_id, []).append(entry)
+            t_bucket = self._by_task.get(entry.task_id)
+            if t_bucket is None:
+                t_bucket = deque()
+                self._by_task[entry.task_id] = t_bucket
+            t_bucket.append(entry)
 
     def count(self) -> int:
         with self._lock:
@@ -241,8 +273,13 @@ class LocalAuditStore:
         if not task_id or not caller_spiffe:
             return False
         with self._lock:
-            entries = self._by_task.get(task_id, [])
+            entries = self._by_task.get(task_id)
+            if not entries:
+                return False
             for item in entries:
+                # Never treat rejected `AUTHZ_DENIED` or `DENY` probes as legitimate task participants!
+                if item.event_type == AuditEventType.AUTHZ_DENIED or item.decision.startswith("DENY"):
+                    continue
                 if item.node_spiffe_id == caller_spiffe:
                     return True
                 ad = item.action_detail or {}
@@ -262,6 +299,7 @@ class LocalAuditStore:
         req: HTTPRequestContext,
         trust_resolver: TrustBundleResolver,
         require_task_id: bool = True,
+        expected_aud: str = "",
     ) -> Tuple[str, str]:
         """Authenticate `GET /v1/audit/local?task_id=<id>` with anti-replay `lct-audit-query+jwt`."""
         mode = (req.header("X-LCT-Audit-Mode") or "").strip()
@@ -298,8 +336,7 @@ class LocalAuditStore:
                 parsed = SpiffeId.parse(caller_spiffe)
                 is_authorized = (
                     caller_spiffe in self._authorized_auditors
-                    or parsed.path in _DEFAULT_AUTHORIZED_AUDITOR_PATHS
-                    or parsed.path.startswith("/ns/audit/sa/")
+                    or _is_default_authorized_auditor(parsed)
                     or (
                         self._allow_task_participant_query
                         and bool(expected_task_filter)
@@ -329,6 +366,15 @@ class LocalAuditStore:
             raise AuditIngestError("Audit query JWS missing jti")
         if str(claims.get("task_id") or "") != expected_task_filter:
             raise AuditIngestError("Signed task_id filter mismatch with query string")
+        clean_expected_aud = str(expected_aud or "").strip()
+        claim_aud = str(claims.get("aud") or "").strip()
+        if clean_expected_aud:
+            if claim_aud != clean_expected_aud:
+                raise AuditIngestError(
+                    f"Audit query audience {claim_aud!r} != target node {clean_expected_aud!r}"
+                )
+        elif claim_aud:
+            raise AuditIngestError(f"Unexpected audit query audience {claim_aud!r}")
 
         replay_key = f"{caller_id}:{jti}"
         with self._query_replay_lock:
@@ -355,7 +401,10 @@ class LocalAuditStore:
     ) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
         try:
             _, task_filter = self.authorize_read_query(
-                req, trust_resolver, require_task_id=require_task_id
+                req,
+                trust_resolver,
+                require_task_id=require_task_id,
+                expected_aud=node_spiffe_id,
             )
         except PermissionError as exc:
             return 401, {"error": "audit_auth_required", "detail": str(exc)}, {}
@@ -378,13 +427,16 @@ class LocalAuditStore:
 def build_audit_query_headers(
     signer: WorkloadIdentity | TrustDomainCA,
     task_id: Optional[str] = None,
+    target_aud: Optional[str] = None,
 ) -> Dict[str, str]:
-    """Mint a fresh anti-replay `lct-audit-query+jwt` header set for audit pull requests."""
-    query_claims = {
+    """Mint a fresh anti-replay `lct-audit-query+jwt` header set bound to `target_aud`."""
+    query_claims: Dict[str, Any] = {
         "jti": f"audq-{uuid.uuid4().hex}",
         "iat": time.time(),
         "task_id": task_id or "",
     }
+    if target_aud:
+        query_claims["aud"] = str(target_aud)
     if isinstance(signer, TrustDomainCA):
         q_jws = jws_sign_compact(
             payload=query_claims,
@@ -396,14 +448,15 @@ def build_audit_query_headers(
             "X-LCT-Audit-Domain": signer.trust_domain,
             "X-LCT-Audit-Auth": q_jws,
         }
+    kp, svid, _, _ = signer.snapshot()
     q_jws = jws_sign_compact(
         payload=query_claims,
-        keypair=signer.keypair,
+        keypair=kp,
         typ="lct-audit-query+jwt",
     )
     return {
         "X-LCT-Audit-Mode": "workload",
-        "X-LCT-Audit-SVID": signer.workload_svid,
+        "X-LCT-Audit-SVID": svid,
         "X-LCT-Audit-Auth": q_jws,
     }
 
@@ -448,7 +501,6 @@ class AuditStreamEmitter:
         self._flush_thread: Optional[threading.Thread] = None
         self._seq: int = 0
         self._prev_hash: str = "GENESIS"
-        self._local_entries: List[AuditEntry] = []
         if self._best_effort_remote and self._collector is not None:
             self._start_background_flusher()
 
@@ -539,17 +591,16 @@ class AuditStreamEmitter:
             if permissions_summary is not None
             else None
         )
-        receipt_dict = dict(receipt_payload) if receipt_payload is not None else None
+        receipt_dict = _sanitize_receipt_payload(receipt_payload)
 
         with self._lock:
-            # Dynamically read live SVID & keypair on every emission so SVID/key renewal
-            # takes effect immediately without stale SVID expiration errors!
+            # Dynamically read live SVID & keypair atomically on every emission so SVID/key renewal
+            # takes effect immediately without torn reads or stale SVID expiration errors!
             if isinstance(self._signer, TrustDomainCA):
                 live_svid_or_domain = self._signer.trust_domain
                 live_keypair = self._signer.active_keypair
             else:
-                live_svid_or_domain = self._signer.workload_svid
-                live_keypair = self._signer.keypair
+                live_keypair, live_svid_or_domain, _, _ = self._signer.snapshot()
             self.node_svid_or_domain = live_svid_or_domain
             self._keypair = live_keypair
 
@@ -602,7 +653,6 @@ class AuditStreamEmitter:
             self._seq += 1
             self._prev_hash = entry_h
             self.local_store.record(final_entry)
-            self._local_entries = self.local_store.get_all()
             if self._collector is not None and self._best_effort_remote:
                 self._pending_remote.append(final_entry)
 
@@ -658,9 +708,11 @@ class AuditCollectorService:
         self.max_streams = int(max_streams)
         self._lock = threading.Lock()
         self._entries: List[Dict[str, Any]] = []
+        self._by_task: Dict[str, List[Dict[str, Any]]] = {}
         # Anti-replay / anti-overwrite index `(stream_id, stream_seq) -> entry_hash`
         self._seen_stream_seqs: Dict[Tuple[str, int], str] = {}
         self._stream_seq_timestamps: Dict[str, Dict[int, float]] = {}
+        self._stream_watermarks: Dict[str, Tuple[int, float]] = {}
         self._query_replay_lock = threading.Lock()
         self._seen_query_jtis: "OrderedDict[str, float]" = OrderedDict()
         self._http = ManagedHTTPService(
@@ -778,24 +830,43 @@ class AuditCollectorService:
 
             if stream_ts_map:
                 tol = self.stream_timestamp_tolerance_seconds
-                for existing_seq, existing_ts in stream_ts_map.items():
-                    if existing_seq < entry.stream_seq and entry.timestamp < (existing_ts - tol):
+                wm = self._stream_watermarks.get(entry.stream_id)
+                if wm is not None and entry.stream_seq > wm[0]:
+                    # Fast O(1) monotonic in-order path!
+                    if entry.timestamp < (wm[1] - tol):
                         raise AuditIngestError(
                             f"Non-monotonic AuditEntry timestamp on stream {entry.stream_id!r}: "
-                            f"seq={entry.stream_seq} ts={entry.timestamp:.3f} < prior seq={existing_seq} ts={existing_ts:.3f} - {tol}s"
+                            f"seq={entry.stream_seq} ts={entry.timestamp:.3f} < prior seq={wm[0]} ts={wm[1]:.3f} - {tol}s"
                         )
-                    if existing_seq > entry.stream_seq and entry.timestamp > (existing_ts + tol):
-                        raise AuditIngestError(
-                            f"Non-monotonic AuditEntry timestamp on stream {entry.stream_id!r}: "
-                            f"seq={entry.stream_seq} ts={entry.timestamp:.3f} > later seq={existing_seq} ts={existing_ts:.3f} + {tol}s"
-                        )
+                else:
+                    # Out-of-order TCP packet fallback: verify against recorded stream entries
+                    for existing_seq, existing_ts in stream_ts_map.items():
+                        if existing_seq < entry.stream_seq and entry.timestamp < (existing_ts - tol):
+                            raise AuditIngestError(
+                                f"Non-monotonic AuditEntry timestamp on stream {entry.stream_id!r}: "
+                                f"seq={entry.stream_seq} ts={entry.timestamp:.3f} < prior seq={existing_seq} ts={existing_ts:.3f} - {tol}s"
+                            )
+                        if existing_seq > entry.stream_seq and entry.timestamp > (existing_ts + tol):
+                            raise AuditIngestError(
+                                f"Non-monotonic AuditEntry timestamp on stream {entry.stream_id!r}: "
+                                f"seq={entry.stream_seq} ts={entry.timestamp:.3f} > later seq={existing_seq} ts={existing_ts:.3f} + {tol}s"
+                            )
 
             if stream_ts_map is None:
                 stream_ts_map = {}
                 self._stream_seq_timestamps[entry.stream_id] = stream_ts_map
-            stream_ts_map[entry.stream_seq] = float(entry.timestamp)
+            f_ts = float(entry.timestamp)
+            stream_ts_map[entry.stream_seq] = f_ts
+            cur_wm = self._stream_watermarks.get(entry.stream_id)
+            if cur_wm is None or entry.stream_seq > cur_wm[0]:
+                self._stream_watermarks[entry.stream_id] = (
+                    entry.stream_seq,
+                    max(f_ts, cur_wm[1]) if cur_wm is not None else f_ts,
+                )
             self._seen_stream_seqs[seq_key] = entry.entry_hash
-            self._entries.append(entry.to_dict())
+            entry_dict = entry.to_dict()
+            self._entries.append(entry_dict)
+            self._by_task.setdefault(entry.task_id, []).append(entry_dict)
             return len(self._entries)
 
     def get_all_entries(self) -> List[AuditEntry]:
@@ -832,8 +903,7 @@ class AuditCollectorService:
                 parsed = SpiffeId.parse(caller_spiffe)
                 is_authorized = (
                     caller_spiffe in self._authorized_auditors
-                    or parsed.path in _DEFAULT_AUTHORIZED_AUDITOR_PATHS
-                    or parsed.path.startswith("/ns/audit/sa/")
+                    or _is_default_authorized_auditor(parsed)
                 )
                 if not is_authorized:
                     raise AuditIngestError(
@@ -860,6 +930,13 @@ class AuditCollectorService:
         expected_task_filter = str(req.query.get("task_id") or "")
         if str(claims.get("task_id") or "") != expected_task_filter:
             raise AuditIngestError("Signed task_id filter mismatch with query string")
+        claim_aud_col = str(claims.get("aud") or "").strip()
+        if claim_aud_col and claim_aud_col not in (
+            "audit-collector",
+            "spiffe://org-audit.io/ns/lineage-audit/sa/audit-collector",
+            "spiffe://org-audit.io/ns/sys/sa/audit-collector",
+        ):
+            raise AuditIngestError(f"Audit collector query audience mismatch: {claim_aud_col!r}")
 
         replay_key = f"{caller_id}:{jti}"
         with self._query_replay_lock:
@@ -920,11 +997,11 @@ class AuditCollectorService:
                 return 403, {"error": "unauthorized_auditor_principal", "detail": str(exc)}, {}
 
             task_filter = req.query.get("task_id")
+            if isinstance(task_filter, list):
+                task_filter = task_filter[0] if task_filter else None
             with self._lock:
                 if task_filter:
-                    items = [
-                        e for e in self._entries if e.get("task_id") == task_filter
-                    ]
+                    items = list(self._by_task.get(str(task_filter), ()))
                 else:
                     items = list(self._entries)
             return 200, {"entries": items}, {}
@@ -1036,29 +1113,10 @@ class AuditCollectorClient:
             headers: Dict[str, str] = {}
             if active_signer is not None:
                 # Mint fresh jti per candidate attempt so locator failover never trips anti-replay!
-                query_claims = {
-                    "jti": f"audq-{uuid.uuid4().hex}",
-                    "iat": time.time(),
-                    "task_id": task_id or "",
-                }
-                if isinstance(active_signer, TrustDomainCA):
-                    q_jws = jws_sign_compact(
-                        payload=query_claims,
-                        keypair=active_signer.active_keypair,
-                        typ="lct-audit-query+jwt",
-                    )
-                    headers["X-LCT-Audit-Mode"] = "domain_authority"
-                    headers["X-LCT-Audit-Domain"] = active_signer.trust_domain
-                    headers["X-LCT-Audit-Auth"] = q_jws
-                else:
-                    q_jws = jws_sign_compact(
-                        payload=query_claims,
-                        keypair=active_signer.keypair,
-                        typ="lct-audit-query+jwt",
-                    )
-                    headers["X-LCT-Audit-Mode"] = "workload"
-                    headers["X-LCT-Audit-SVID"] = active_signer.workload_svid
-                    headers["X-LCT-Audit-Auth"] = q_jws
+                col_aud = str(getattr(loc, "spiffe_id", "") or "audit-collector")
+                headers = build_audit_query_headers(
+                    active_signer, task_id=task_id, target_aud=col_aud
+                )
 
             try:
                 with httpx.Client(

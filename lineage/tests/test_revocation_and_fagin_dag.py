@@ -51,7 +51,7 @@ class TestRevocationAndFaginDAG(unittest.TestCase):
         resolver = TrustBundleResolver()
         resolver.register_domain_ca(ca)
 
-        w_svc = ca.issue_workload("/ns/sys/sa/revocation-svc")
+        w_svc = ca.issue_workload("/ns/sys/sa/revocation")
         w_coord = ca.issue_workload("/ns/coord/sa/agent-a")
 
         svc = RevocationService(w_svc, resolver)
@@ -76,7 +76,7 @@ class TestRevocationAndFaginDAG(unittest.TestCase):
             auth_tok = mint_root_token(
                 ca,
                 "task-live",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_coord.jkt,
                 w_coord.spiffe_id,
                 w_coord.jkt,
@@ -133,7 +133,7 @@ class TestRevocationAndFaginDAG(unittest.TestCase):
             t_root = mint_root_token(
                 ca_alpha,
                 "task-dag-fagin",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_a.spiffe_id,
                 w_a.jkt,

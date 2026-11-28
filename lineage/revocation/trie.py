@@ -113,6 +113,7 @@ class LineagePrefixTrie:
     """Thread-safe trust-domain-isolated segment-exact prefix trie + workload quarantine registry."""
 
     def __init__(self) -> None:
+        self._write_lock = threading.RLock()
         self._cond = threading.Condition(threading.RLock())
         self._wildcard_root = _TrieNode()
         self._domain_roots: Dict[str, _TrieNode] = {}
@@ -187,9 +188,12 @@ class LineagePrefixTrie:
             time.time() if timestamp is None else timestamp, "timestamp"
         )
 
-        with self._cond:
-            target_root = self._select_target_root_locked(trust_domain)
-            next_ver = self._version + 1
+        if trust_domain is not None:
+            SpiffeId.parse(f"spiffe://{trust_domain}/authority/ca")
+
+        with self._write_lock:
+            with self._cond:
+                next_ver = self._version + 1
             provisional = RevocationEvent(
                 version=next_ver,
                 kind=kind,
@@ -205,11 +209,13 @@ class LineagePrefixTrie:
             event = RevocationEvent(
                 **{**provisional.__dict__, "service_signature": sig}
             )
-            self._insert_into_root(target_root, segments, event)
-            self._version = next_ver
-            self._events.append(event)
-            self._cond.notify_all()
-            return event
+            with self._cond:
+                target_root = self._select_target_root_locked(trust_domain)
+                self._insert_into_root(target_root, segments, event)
+                self._version = next_ver
+                self._events.append(event)
+                self._cond.notify_all()
+                return event
 
     def quarantine_workload(
         self,
@@ -226,8 +232,9 @@ class LineagePrefixTrie:
             time.time() if timestamp is None else timestamp, "timestamp"
         )
 
-        with self._cond:
-            next_ver = self._version + 1
+        with self._write_lock:
+            with self._cond:
+                next_ver = self._version + 1
             provisional = RevocationEvent(
                 version=next_ver,
                 kind=RevocationKind.WORKLOAD_QUARANTINE,
@@ -243,37 +250,39 @@ class LineagePrefixTrie:
             event = RevocationEvent(
                 **{**provisional.__dict__, "service_signature": sig}
             )
-            if spiffe.uri not in self._quarantined_workloads:
-                self._quarantined_workloads[spiffe.uri] = event
-            self._version = next_ver
-            self._events.append(event)
-            self._cond.notify_all()
-            return event
+            with self._cond:
+                if spiffe.uri not in self._quarantined_workloads:
+                    self._quarantined_workloads[spiffe.uri] = event
+                self._version = next_ver
+                self._events.append(event)
+                self._cond.notify_all()
+                return event
 
     def apply_replicated_event(self, event: RevocationEvent) -> bool:
         """Apply an already-verified RevocationEvent in monotonic version order."""
-        with self._cond:
-            if event.version <= self._version:
-                return False
-            if event.version != self._version + 1:
-                raise ValueError(
-                    f"Out-of-order revocation event: expected v{self._version + 1}, got v{event.version}"
-                )
-            if event.kind in (RevocationKind.FULL_CHAIN, RevocationKind.SUBTREE):
-                segments = parse_revocation_prefix(event.target)
-                target_root = self._select_target_root_locked(event.trust_domain)
-                self._insert_into_root(target_root, segments, event)
-            elif event.kind == RevocationKind.WORKLOAD_QUARANTINE:
-                spiffe = SpiffeId.parse(event.target)
-                if spiffe.uri not in self._quarantined_workloads:
-                    self._quarantined_workloads[spiffe.uri] = event
-            else:
-                raise ValueError(f"Unsupported RevocationKind: {event.kind}")
+        with self._write_lock:
+            with self._cond:
+                if event.version <= self._version:
+                    return False
+                if event.version != self._version + 1:
+                    raise ValueError(
+                        f"Out-of-order revocation event: expected v{self._version + 1}, got v{event.version}"
+                    )
+                if event.kind in (RevocationKind.FULL_CHAIN, RevocationKind.SUBTREE):
+                    segments = parse_revocation_prefix(event.target)
+                    target_root = self._select_target_root_locked(event.trust_domain)
+                    self._insert_into_root(target_root, segments, event)
+                elif event.kind == RevocationKind.WORKLOAD_QUARANTINE:
+                    spiffe = SpiffeId.parse(event.target)
+                    if spiffe.uri not in self._quarantined_workloads:
+                        self._quarantined_workloads[spiffe.uri] = event
+                else:
+                    raise ValueError(f"Unsupported RevocationKind: {event.kind}")
 
-            self._version = event.version
-            self._events.append(event)
-            self._cond.notify_all()
-            return True
+                self._version = event.version
+                self._events.append(event)
+                self._cond.notify_all()
+                return True
 
     def check_lineage_path(
         self, lineage_path: str, trust_domain: Optional[str] = None
@@ -346,53 +355,54 @@ class LineagePrefixTrie:
 
     def apply_verified_replica_event(self, event: RevocationEvent) -> bool:
         """Apply a cryptographically verified replica event (safe across upstream service restarts)."""
-        with self._cond:
-            if event.service_signature:
-                if event.service_signature in self._seen_replica_signatures:
+        with self._write_lock:
+            with self._cond:
+                if event.service_signature:
+                    if event.service_signature in self._seen_replica_signatures:
+                        return False
+                elif event.version <= self._version:
                     return False
-            elif event.version <= self._version:
-                return False
 
-            assigned_ver = (
-                event.version
-                if event.version == self._version + 1
-                else (self._version + 1)
-            )
-            stored = (
-                event
-                if assigned_ver == event.version
-                else RevocationEvent(
-                    version=assigned_ver,
-                    kind=event.kind,
-                    target=event.target,
-                    reason=event.reason,
-                    requested_by=event.requested_by,
-                    timestamp=event.timestamp,
-                    service_signature=event.service_signature,
-                    service_svid=event.service_svid,
-                    trust_domain=event.trust_domain,
-                    origin_version=event.origin_version
-                    if event.origin_version is not None
-                    else event.version,
+                assigned_ver = (
+                    event.version
+                    if event.version == self._version + 1
+                    else (self._version + 1)
                 )
-            )
-            if stored.kind in (RevocationKind.FULL_CHAIN, RevocationKind.SUBTREE):
-                segments = parse_revocation_prefix(stored.target)
-                target_root = self._select_target_root_locked(stored.trust_domain)
-                self._insert_into_root(target_root, segments, stored)
-            elif stored.kind == RevocationKind.WORKLOAD_QUARANTINE:
-                spiffe = SpiffeId.parse(stored.target)
-                if spiffe.uri not in self._quarantined_workloads:
-                    self._quarantined_workloads[spiffe.uri] = stored
-            else:
-                raise ValueError(f"Unsupported RevocationKind: {stored.kind}")
+                stored = (
+                    event
+                    if assigned_ver == event.version
+                    else RevocationEvent(
+                        version=assigned_ver,
+                        kind=event.kind,
+                        target=event.target,
+                        reason=event.reason,
+                        requested_by=event.requested_by,
+                        timestamp=event.timestamp,
+                        service_signature=event.service_signature,
+                        service_svid=event.service_svid,
+                        trust_domain=event.trust_domain,
+                        origin_version=event.origin_version
+                        if event.origin_version is not None
+                        else event.version,
+                    )
+                )
+                if stored.kind in (RevocationKind.FULL_CHAIN, RevocationKind.SUBTREE):
+                    segments = parse_revocation_prefix(stored.target)
+                    target_root = self._select_target_root_locked(stored.trust_domain)
+                    self._insert_into_root(target_root, segments, stored)
+                elif stored.kind == RevocationKind.WORKLOAD_QUARANTINE:
+                    spiffe = SpiffeId.parse(stored.target)
+                    if spiffe.uri not in self._quarantined_workloads:
+                        self._quarantined_workloads[spiffe.uri] = stored
+                else:
+                    raise ValueError(f"Unsupported RevocationKind: {stored.kind}")
 
-            self._version = assigned_ver
-            self._events.append(stored)
-            if event.service_signature:
-                self._seen_replica_signatures[event.service_signature] = stored
-            self._cond.notify_all()
-            return True
+                self._version = assigned_ver
+                self._events.append(stored)
+                if event.service_signature:
+                    self._seen_replica_signatures[event.service_signature] = stored
+                self._cond.notify_all()
+                return True
 
     def ingest_federated_event(
         self, event: RevocationEvent, origin_instance_jkt: str = ""
@@ -404,45 +414,46 @@ class LineagePrefixTrie:
             event.origin_version if event.origin_version is not None else event.version
         )
         key = (event.trust_domain, origin_instance_jkt, orig_ver)
-        with self._cond:
-            existing = self._seen_federated_origins.get(key)
-            if existing is not None:
-                if (
-                    existing.service_signature != event.service_signature
-                    or existing.core_claims() != event.core_claims()
-                ):
-                    raise ValueError(
-                        f"Equivocated federated RevocationEvent for ({event.trust_domain!r}, "
-                        f"instance_jkt={origin_instance_jkt!r}, origin_version={orig_ver})"
-                    )
-                return existing
+        with self._write_lock:
+            with self._cond:
+                existing = self._seen_federated_origins.get(key)
+                if existing is not None:
+                    if (
+                        existing.service_signature != event.service_signature
+                        or existing.core_claims() != event.core_claims()
+                    ):
+                        raise ValueError(
+                            f"Equivocated federated RevocationEvent for ({event.trust_domain!r}, "
+                            f"instance_jkt={origin_instance_jkt!r}, origin_version={orig_ver})"
+                        )
+                    return existing
 
-            next_ver = self._version + 1
-            reindexed = RevocationEvent(
-                version=next_ver,
-                kind=event.kind,
-                target=event.target,
-                reason=event.reason,
-                requested_by=event.requested_by,
-                timestamp=event.timestamp,
-                service_signature=event.service_signature,
-                service_svid=event.service_svid,
-                trust_domain=event.trust_domain,
-                origin_version=orig_ver,
-            )
-            if reindexed.kind in (RevocationKind.FULL_CHAIN, RevocationKind.SUBTREE):
-                segments = parse_revocation_prefix(reindexed.target)
-                target_root = self._select_target_root_locked(reindexed.trust_domain)
-                self._insert_into_root(target_root, segments, reindexed)
-            elif reindexed.kind == RevocationKind.WORKLOAD_QUARANTINE:
-                spiffe = SpiffeId.parse(reindexed.target)
-                if spiffe.uri not in self._quarantined_workloads:
-                    self._quarantined_workloads[spiffe.uri] = reindexed
-            else:
-                raise ValueError(f"Unsupported RevocationKind: {reindexed.kind}")
+                next_ver = self._version + 1
+                reindexed = RevocationEvent(
+                    version=next_ver,
+                    kind=event.kind,
+                    target=event.target,
+                    reason=event.reason,
+                    requested_by=event.requested_by,
+                    timestamp=event.timestamp,
+                    service_signature=event.service_signature,
+                    service_svid=event.service_svid,
+                    trust_domain=event.trust_domain,
+                    origin_version=orig_ver,
+                )
+                if reindexed.kind in (RevocationKind.FULL_CHAIN, RevocationKind.SUBTREE):
+                    segments = parse_revocation_prefix(reindexed.target)
+                    target_root = self._select_target_root_locked(reindexed.trust_domain)
+                    self._insert_into_root(target_root, segments, reindexed)
+                elif reindexed.kind == RevocationKind.WORKLOAD_QUARANTINE:
+                    spiffe = SpiffeId.parse(reindexed.target)
+                    if spiffe.uri not in self._quarantined_workloads:
+                        self._quarantined_workloads[spiffe.uri] = reindexed
+                else:
+                    raise ValueError(f"Unsupported RevocationKind: {reindexed.kind}")
 
-            self._version = next_ver
-            self._events.append(reindexed)
-            self._seen_federated_origins[key] = reindexed
-            self._cond.notify_all()
-            return reindexed
+                self._version = next_ver
+                self._events.append(reindexed)
+                self._seen_federated_origins[key] = reindexed
+                self._cond.notify_all()
+                return reindexed

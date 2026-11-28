@@ -28,7 +28,7 @@ from lineage.common.crypto import CryptoError, compute_jwk_thumbprint, sha256_he
 from lineage.common.mtls import MTLSError, compute_x509_spki_sha256_hex
 from lineage.identity.spiffe import IdentityError, SpiffeId
 
-_ANCHOR_RE = re.compile(r"^sha256:([0-9a-f]{64}):([0-9a-f]{64}|keyless)$")
+_ANCHOR_RE = re.compile(r"^sha256:([0-9a-f]{64}):([0-9a-f]{64}|keyless)\Z")
 
 
 class TrustAnchorPinError(Exception):
@@ -42,6 +42,8 @@ def parse_trust_anchor_value(raw: str) -> Tuple[Optional[str], str]:
     """
     if not isinstance(raw, str) or not raw.strip():
         raise TrustAnchorPinError("Empty trust anchor string")
+    if "\r" in raw or "\n" in raw:
+        raise TrustAnchorPinError("Newline characters are forbidden in single trust anchor value")
     parts = raw.strip().split()
     if len(parts) == 1:
         domain = None

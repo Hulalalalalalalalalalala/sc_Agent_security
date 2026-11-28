@@ -47,7 +47,7 @@ from lineage.federation.locators import (
     seed_candidate_descriptor_urls,
 )
 from lineage.identity import IdentityError, SpiffeId, TrustBundleResolver, WorkloadIdentity
-from lineage.k8s.bootstrap_services import (
+from lineage.common.k8s_sa import (
     K8S_SA_TOKEN_PATH,
     create_ca_pop_jws,
     resolve_sa_token_path,

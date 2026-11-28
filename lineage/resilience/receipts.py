@@ -15,7 +15,7 @@ import enum
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from lineage.common.crypto import (
     CryptoError,
@@ -24,6 +24,7 @@ from lineage.common.crypto import (
     jws_sign_compact,
     jws_verify_compact,
     require_finite_timestamp,
+    sha256_b64url,
     sha256_canonical_b64url,
 )
 from lineage.identity.spiffe import IdentityError, SpiffeId, WorkloadIdentity
@@ -381,6 +382,12 @@ class SkipLevelReceipt:
     result_sha256: str
     timestamp: float
     jws_signature: str
+    token_sha256: str = ""
+    lineage_root_block_hash: str = ""
+    lineage_leaf_block_hash: str = ""
+    lineage_sub: str = ""
+    lineage_path: str = ""
+    ordered_delegates: Tuple[str, ...] = ()
 
     def core_claims(self) -> Dict[str, Any]:
         return {
@@ -390,7 +397,12 @@ class SkipLevelReceipt:
             "skipped_ancestors": list(self.skipped_ancestors),
             "target_ancestor_spiffe_id": self.target_ancestor_spiffe_id,
             "target_ancestor_jkt": self.target_ancestor_jkt,
-            "compact_lineage_token": self.compact_lineage_token,
+            "token_sha256": self.token_sha256,
+            "lineage_root_block_hash": self.lineage_root_block_hash,
+            "lineage_leaf_block_hash": self.lineage_leaf_block_hash,
+            "lineage_sub": self.lineage_sub,
+            "lineage_path": self.lineage_path,
+            "ordered_delegates": list(self.ordered_delegates),
             "failure_evidence": self.failure_evidence.to_dict(),
             "result_sha256": self.result_sha256,
             "timestamp": self.timestamp,
@@ -398,8 +410,16 @@ class SkipLevelReceipt:
 
     def to_dict(self) -> Dict[str, Any]:
         d = self.core_claims()
+        d["compact_lineage_token"] = self.compact_lineage_token
         d["child_svid"] = self.child_svid
         d["result_payload"] = self.result_payload
+        d["jws_signature"] = self.jws_signature
+        return d
+
+    def to_redacted_audit_dict(self) -> Dict[str, Any]:
+        """Export receipt for `AuditEntry.receipt_payload` without raw tokens or business payload."""
+        d = self.core_claims()
+        d["child_svid"] = self.child_svid
         d["jws_signature"] = self.jws_signature
         return d
 
@@ -414,14 +434,17 @@ class SkipLevelReceipt:
         result_payload: Mapping[str, Any],
         now: Optional[float] = None,
     ) -> "SkipLevelReceipt":
+        child_kp, child_svid, _, child_jkt = child_identity.snapshot()
         if lineage_token.holder_spiffe_id != child_identity.spiffe_id:
             raise ResilienceError("Child is not the holder of the supplied LineageToken")
-        if lineage_token.holder_cnf_jkt != child_identity.jkt:
+        if lineage_token.holder_cnf_jkt != child_jkt:
             raise ResilienceError("Child key jkt does not match LineageToken holder_cnf_jkt")
 
         skipped_tuple = tuple(SpiffeId.parse(s).uri for s in skipped_ancestors)
         if not skipped_tuple:
             raise ResilienceError("SkipLevelReceipt must specify at least one skipped ancestor")
+        if len(skipped_tuple) != len(set(skipped_tuple)):
+            raise ResilienceError("Duplicate SPIFFE IDs in skipped_ancestors")
 
         target_spiffe = SpiffeId.parse(target_ancestor_spiffe_id).uri
         target_jkt = resolve_verified_ancestor_jkt(lineage_token, target_spiffe)
@@ -436,6 +459,7 @@ class SkipLevelReceipt:
         if target_idx >= child_idx:
             raise ResilienceError("Target ancestor must be strictly upstream of child")
 
+        expected_intermediate = delegates[target_idx + 1 : child_idx]
         for sk in skipped_tuple:
             if sk not in delegates:
                 raise ResilienceError(f"Skipped node {sk!r} is not on delegation chain")
@@ -444,29 +468,41 @@ class SkipLevelReceipt:
                 raise ResilienceError(
                     f"Skipped ancestor {sk!r} must lie strictly between {target_spiffe!r} and {child_identity.spiffe_id!r}"
                 )
+        if set(skipped_tuple) != set(expected_intermediate):
+            raise ResilienceError(
+                f"Incomplete skipped_ancestors {list(skipped_tuple)!r}: must cover all intermediate hops {list(expected_intermediate)!r}"
+            )
 
         res_dict = dict(result_payload)
         res_hash = sha256_canonical_b64url(res_dict)
+        compact_tok = lineage_token.encode_compact()
+        tok_hash = sha256_b64url(compact_tok.encode("ascii"))
         ts = require_finite_timestamp(time.time() if now is None else now, "timestamp")
 
         provisional = cls(
             receipt_id=f"skip-{uuid.uuid4().hex}",
             task_id=lineage_token.task_id,
             child_spiffe_id=child_identity.spiffe_id,
-            child_svid=child_identity.workload_svid,
+            child_svid=child_svid,
             skipped_ancestors=skipped_tuple,
             target_ancestor_spiffe_id=target_spiffe,
             target_ancestor_jkt=target_jkt,
-            compact_lineage_token=lineage_token.encode_compact(),
+            compact_lineage_token=compact_tok,
             failure_evidence=failure_evidence,
             result_payload=res_dict,
             result_sha256=res_hash,
             timestamp=ts,
             jws_signature="",
+            token_sha256=tok_hash,
+            lineage_root_block_hash=lineage_token.root_block_hash,
+            lineage_leaf_block_hash=lineage_token.leaf_block_hash,
+            lineage_sub=lineage_token.sub,
+            lineage_path=lineage_token.lineage_path,
+            ordered_delegates=tuple(delegates),
         )
         sig = jws_sign_compact(
             payload=provisional.core_claims(),
-            keypair=child_identity.keypair,
+            keypair=child_kp,
             typ="lct-skip-return+jwt",
         )
         return cls(**{**provisional.__dict__, "jws_signature": sig})
@@ -478,7 +514,7 @@ class SkipLevelReceipt:
         trust_resolver: TrustBundleResolver,
         now: Optional[float] = None,
     ) -> Tuple["SkipLevelReceipt", LineageToken]:
-        """Verify receipt signature, SVID, result hash, and ancestral topological validity."""
+        """Verify receipt signature, SVID, result/token hashes, and complete ancestral topology."""
         if not isinstance(raw, Mapping):
             raise ResilienceError("SkipLevelReceipt must be a JSON object")
         try:
@@ -506,26 +542,48 @@ class SkipLevelReceipt:
             if computed_res_hash != raw.get("result_sha256"):
                 raise ResilienceError("SkipLevelReceipt result_sha256 integrity mismatch")
 
+            compact_tok = str(raw["compact_lineage_token"])
+            computed_tok_hash = sha256_b64url(compact_tok.encode("ascii"))
+            raw_tok_hash = str(raw.get("token_sha256") or computed_tok_hash)
+            if computed_tok_hash != raw_tok_hash:
+                raise ResilienceError("SkipLevelReceipt token_sha256 integrity mismatch")
+
             skipped_raw = raw.get("skipped_ancestors", [])
             if not isinstance(skipped_raw, list) or not skipped_raw:
                 raise ResilienceError("SkipLevelReceipt requires non-empty skipped_ancestors")
+            skipped_parsed = tuple(SpiffeId.parse(str(s)).uri for s in skipped_raw)
+            if len(skipped_parsed) != len(set(skipped_parsed)):
+                raise ResilienceError("Duplicate SPIFFE IDs in skipped_ancestors")
+
+            raw_ord = raw.get("ordered_delegates")
+            ord_tuple = (
+                tuple(SpiffeId.parse(str(x)).uri for x in raw_ord)
+                if isinstance(raw_ord, list)
+                else ()
+            )
 
             receipt = cls(
                 receipt_id=str(raw["receipt_id"]),
                 task_id=str(raw["task_id"]),
                 child_spiffe_id=child_spiffe,
                 child_svid=child_svid,
-                skipped_ancestors=tuple(SpiffeId.parse(str(s)).uri for s in skipped_raw),
+                skipped_ancestors=skipped_parsed,
                 target_ancestor_spiffe_id=SpiffeId.parse(
                     str(raw["target_ancestor_spiffe_id"])
                 ).uri,
                 target_ancestor_jkt=str(raw["target_ancestor_jkt"]),
-                compact_lineage_token=str(raw["compact_lineage_token"]),
+                compact_lineage_token=compact_tok,
                 failure_evidence=FailureEvidence.from_dict(raw["failure_evidence"]),
                 result_payload=res_dict,
                 result_sha256=computed_res_hash,
                 timestamp=receipt_ts,
                 jws_signature=str(raw["jws_signature"]),
+                token_sha256=raw_tok_hash,
+                lineage_root_block_hash=str(raw.get("lineage_root_block_hash") or ""),
+                lineage_leaf_block_hash=str(raw.get("lineage_leaf_block_hash") or ""),
+                lineage_sub=str(raw.get("lineage_sub") or ""),
+                lineage_path=str(raw.get("lineage_path") or ""),
+                ordered_delegates=ord_tuple,
             )
 
             _, signed_claims = jws_verify_compact(
@@ -551,6 +609,16 @@ class SkipLevelReceipt:
             raise ResilienceError("SkipLevelReceipt task_id mismatch with LineageToken")
         if parsed_tok.holder_spiffe_id != child_spiffe or parsed_tok.holder_cnf_jkt != child_jkt:
             raise ResilienceError("SkipLevelReceipt signer does not match LineageToken leaf holder")
+        if receipt.lineage_root_block_hash and parsed_tok.root_block_hash != receipt.lineage_root_block_hash:
+            raise ResilienceError("SkipLevelReceipt lineage_root_block_hash mismatch")
+        if receipt.lineage_leaf_block_hash and parsed_tok.leaf_block_hash != receipt.lineage_leaf_block_hash:
+            raise ResilienceError("SkipLevelReceipt lineage_leaf_block_hash mismatch")
+        if receipt.lineage_sub and parsed_tok.sub != receipt.lineage_sub:
+            raise ResilienceError("SkipLevelReceipt lineage_sub mismatch")
+        if receipt.lineage_path and parsed_tok.lineage_path != receipt.lineage_path:
+            raise ResilienceError("SkipLevelReceipt lineage_path mismatch")
+        if receipt.ordered_delegates and tuple(parsed_tok.ordered_delegates) != receipt.ordered_delegates:
+            raise ResilienceError("SkipLevelReceipt ordered_delegates mismatch")
 
         expected_anc_jkt = resolve_verified_ancestor_jkt(
             parsed_tok, receipt.target_ancestor_spiffe_id
@@ -569,6 +637,10 @@ class SkipLevelReceipt:
             sk_idx = delegates.index(sk)
             if not (target_idx < sk_idx < child_idx):
                 raise ResilienceError("Invalid topological ordering of skipped_ancestors")
+        if set(receipt.skipped_ancestors) != set(delegates[target_idx + 1 : child_idx]):
+            raise ResilienceError(
+                "SkipLevelReceipt skipped_ancestors does not cover all intermediate hops between target and child"
+            )
 
         if receipt.failure_evidence.failed_spiffe_id not in receipt.skipped_ancestors:
             raise ResilienceError(
@@ -576,6 +648,96 @@ class SkipLevelReceipt:
             )
 
         return receipt, parsed_tok
+
+    @classmethod
+    def verify_audit_dict(
+        cls,
+        raw: Mapping[str, Any],
+        trust_resolver: TrustBundleResolver,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Verify a redacted `AuditEntry.receipt_payload` (stripped of raw token & result_payload)."""
+        if not isinstance(raw, Mapping):
+            raise ResilienceError("SkipLevelReceipt audit payload must be a JSON object")
+        try:
+            receipt_ts = require_finite_timestamp(
+                raw["timestamp"], "SkipLevelReceipt.timestamp"
+            )
+            eval_ts = (
+                receipt_ts
+                if now is None
+                else require_finite_timestamp(now, "now")
+            )
+            child_spiffe = SpiffeId.parse(str(raw["child_spiffe_id"])).uri
+            child_svid = str(raw["child_svid"])
+            svid_claims = trust_resolver.verify_workload_svid(
+                child_svid, expected_spiffe_id=child_spiffe, now=eval_ts
+            )
+            child_jwk = svid_claims["cnf"]["jwk"]
+
+            skipped_raw = raw.get("skipped_ancestors", [])
+            if not isinstance(skipped_raw, list) or not skipped_raw:
+                raise ResilienceError("SkipLevelReceipt requires non-empty skipped_ancestors")
+            skipped_parsed = tuple(SpiffeId.parse(str(s)).uri for s in skipped_raw)
+            if len(skipped_parsed) != len(set(skipped_parsed)):
+                raise ResilienceError("Duplicate SPIFFE IDs in skipped_ancestors")
+
+            raw_ord = raw.get("ordered_delegates")
+            if not isinstance(raw_ord, list) or len(raw_ord) < 2:
+                raise ResilienceError("SkipLevelReceipt audit payload missing ordered_delegates")
+            delegates = [SpiffeId.parse(str(x)).uri for x in raw_ord]
+            target_spiffe = SpiffeId.parse(str(raw["target_ancestor_spiffe_id"])).uri
+            if target_spiffe not in delegates or delegates[-1] != child_spiffe:
+                raise ResilienceError("SkipLevelReceipt audit ordered_delegates mismatch")
+            target_idx = delegates.index(target_spiffe)
+            child_idx = len(delegates) - 1
+            if target_idx >= child_idx:
+                raise ResilienceError("Target ancestor is not upstream of child")
+            if set(skipped_parsed) != set(delegates[target_idx + 1 : child_idx]):
+                raise ResilienceError("Incomplete skipped_ancestors in audit receipt")
+
+            fe = FailureEvidence.from_dict(raw["failure_evidence"])
+            if fe.failed_spiffe_id not in skipped_parsed:
+                raise ResilienceError("FailureEvidence failed_spiffe_id not in skipped_ancestors")
+
+            tok_hash = str(raw.get("token_sha256") or "").strip()
+            res_hash = str(raw.get("result_sha256") or "").strip()
+            root_hash = str(raw.get("lineage_root_block_hash") or "").strip()
+            leaf_hash = str(raw.get("lineage_leaf_block_hash") or "").strip()
+            l_sub = str(raw.get("lineage_sub") or "").strip()
+            l_path = str(raw.get("lineage_path") or "").strip()
+            if not tok_hash or not res_hash or not root_hash or not leaf_hash or not l_sub or not l_path:
+                raise ResilienceError("SkipLevelReceipt audit payload missing cryptographic commitments")
+
+            expected_core = {
+                "receipt_id": str(raw["receipt_id"]),
+                "task_id": str(raw["task_id"]),
+                "child_spiffe_id": child_spiffe,
+                "skipped_ancestors": list(skipped_parsed),
+                "target_ancestor_spiffe_id": target_spiffe,
+                "target_ancestor_jkt": str(raw["target_ancestor_jkt"]),
+                "token_sha256": tok_hash,
+                "lineage_root_block_hash": root_hash,
+                "lineage_leaf_block_hash": leaf_hash,
+                "lineage_sub": l_sub,
+                "lineage_path": l_path,
+                "ordered_delegates": delegates,
+                "failure_evidence": fe.to_dict(),
+                "result_sha256": res_hash,
+                "timestamp": receipt_ts,
+            }
+            _, signed_claims = jws_verify_compact(
+                str(raw["jws_signature"]),
+                child_jwk,
+                expected_typ="lct-skip-return+jwt",
+            )
+            if canonical_json_bytes(signed_claims) != canonical_json_bytes(expected_core):
+                raise ResilienceError("SkipLevelReceipt audit signature claims mismatch")
+            return expected_core
+        except (KeyError, ValueError, TypeError, IdentityError, CryptoError) as exc:
+            if isinstance(exc, ResilienceError):
+                raise
+            raise ResilienceError(f"Invalid SkipLevelReceipt audit payload: {exc}") from exc
 
 
 def resolve_verified_ancestor_jkt(

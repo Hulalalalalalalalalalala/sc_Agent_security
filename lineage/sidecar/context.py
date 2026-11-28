@@ -66,11 +66,21 @@ def lineage_context_scope(
 
 
 class ActiveRequestStore:
-    """Thread-safe registry of currently active inbound requests scoped by `request_id`."""
+    """Thread-safe bounded registry of currently active inbound requests scoped by `request_id`."""
 
-    def __init__(self) -> None:
+    def __init__(self, ttl_seconds: float = 600.0, max_entries: int = 8192) -> None:
+        self.ttl_seconds = max(5.0, float(ttl_seconds))
+        self.max_entries = max(64, int(max_entries))
         self._lock = threading.Lock()
-        self._active: Dict[str, RequestLineageContext] = {}
+        self._active: "OrderedDict[str, Tuple[RequestLineageContext, float]]" = OrderedDict()
+
+    def _evict_expired_locked(self, now_ts: float) -> None:
+        while self._active:
+            _, (_, exp_at) = next(iter(self._active.items()))
+            if exp_at <= now_ts:
+                self._active.popitem(last=False)
+            else:
+                break
 
     def register(
         self,
@@ -78,6 +88,7 @@ class ActiveRequestStore:
         parsed_token: TokenUnion,
         verification: VerificationResult,
     ) -> RequestLineageContext:
+        now_ts = time.time()
         req_id = f"req-{uuid.uuid4().hex}"
         ctx = RequestLineageContext(
             request_id=req_id,
@@ -88,20 +99,49 @@ class ActiveRequestStore:
             verification=verification,
         )
         with self._lock:
-            self._active[req_id] = ctx
+            self._evict_expired_locked(now_ts)
+            while len(self._active) >= self.max_entries:
+                self._active.popitem(last=False)
+            self._active[req_id] = (ctx, now_ts + self.ttl_seconds)
         return ctx
 
     def get(self, request_id: str) -> Optional[RequestLineageContext]:
+        now_ts = time.time()
         with self._lock:
-            return self._active.get(request_id)
+            self._evict_expired_locked(now_ts)
+            entry = self._active.get(request_id)
+            if entry is None:
+                return None
+            ctx, exp_at = entry
+            if exp_at <= now_ts:
+                self._active.pop(request_id, None)
+                return None
+            return ctx
 
     def release(self, request_id: str) -> None:
         with self._lock:
             self._active.pop(request_id, None)
 
+    def find_matching_context(
+        self, task_id: str, sub: str = ""
+    ) -> Optional[RequestLineageContext]:
+        now_ts = time.time()
+        clean_t = str(task_id or "").strip()
+        clean_s = str(sub or "").strip()
+        if not clean_t:
+            return None
+        with self._lock:
+            self._evict_expired_locked(now_ts)
+            for ctx, exp_at in reversed(self._active.values()):
+                if exp_at > now_ts and ctx.task_id == clean_t and (not clean_s or ctx.sub == clean_s):
+                    return ctx
+        return None
+
     @property
     def active_count(self) -> int:
+        now_ts = time.time()
         with self._lock:
+            self._evict_expired_locked(now_ts)
             return len(self._active)
 
 
@@ -283,11 +323,21 @@ class OAuthRequestContext:
 
 
 class OAuthActiveRequestStore:
-    """Thread-safe active request registry for OAuth 2.0 delegation mode."""
+    """Thread-safe bounded active request registry for OAuth 2.0 delegation mode."""
 
-    def __init__(self) -> None:
+    def __init__(self, ttl_seconds: float = 600.0, max_entries: int = 8192) -> None:
+        self.ttl_seconds = max(5.0, float(ttl_seconds))
+        self.max_entries = max(64, int(max_entries))
         self._lock = threading.Lock()
-        self._active: Dict[str, OAuthRequestContext] = {}
+        self._active: "OrderedDict[str, Tuple[OAuthRequestContext, float]]" = OrderedDict()
+
+    def _evict_expired_locked(self, now_ts: float) -> None:
+        while self._active:
+            _, (_, exp_at) = next(iter(self._active.items()))
+            if exp_at <= now_ts:
+                self._active.popitem(last=False)
+            else:
+                break
 
     def register(
         self,
@@ -302,6 +352,7 @@ class OAuthActiveRequestStore:
         act: Optional[Dict[str, Any]],
         jti: str,
     ) -> OAuthRequestContext:
+        now_ts = time.time()
         req_id = f"req-oauth-{uuid.uuid4().hex}"
         ctx = OAuthRequestContext(
             request_id=req_id,
@@ -316,16 +367,43 @@ class OAuthActiveRequestStore:
             jti=jti,
         )
         with self._lock:
-            self._active[req_id] = ctx
+            self._evict_expired_locked(now_ts)
+            while len(self._active) >= self.max_entries:
+                self._active.popitem(last=False)
+            self._active[req_id] = (ctx, now_ts + self.ttl_seconds)
         return ctx
 
     def get(self, request_id: str) -> Optional[OAuthRequestContext]:
+        now_ts = time.time()
         with self._lock:
-            return self._active.get(request_id)
+            self._evict_expired_locked(now_ts)
+            entry = self._active.get(request_id)
+            if entry is None:
+                return None
+            ctx, exp_at = entry
+            if exp_at <= now_ts:
+                self._active.pop(request_id, None)
+                return None
+            return ctx
 
     def release(self, request_id: str) -> None:
         with self._lock:
             self._active.pop(request_id, None)
+
+    def find_matching_context(
+        self, task_id: str, sub: str = ""
+    ) -> Optional[OAuthRequestContext]:
+        now_ts = time.time()
+        clean_t = str(task_id or "").strip()
+        clean_s = str(sub or "").strip()
+        if not clean_t:
+            return None
+        with self._lock:
+            self._evict_expired_locked(now_ts)
+            for ctx, exp_at in reversed(self._active.values()):
+                if exp_at > now_ts and ctx.task_id == clean_t and (not clean_s or ctx.sub == clean_s):
+                    return ctx
+        return None
 
 
 class OAuthConvergenceInbox:

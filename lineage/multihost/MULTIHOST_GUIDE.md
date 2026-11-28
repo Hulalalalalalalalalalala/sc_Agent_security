@@ -15,9 +15,9 @@
 
 | 物理节点 | 部署角色（Kind 集群） | 自治信任域 | 集群内隔离 Pod / Service CIDR | 本机动态分配的服务槽位（Slots） | 传输层安全要求 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Machine 1** | `alpha` (`lctmh-alpha`) | `org-alpha.io` | `10.241.0.0/16` / `10.97.0.0/16` | `ca_federation`、`directory_federation`、`revocation_federation`、`orchestrator-alpha`、`e2e_sync_hook` | `ca_federation`：只读 HTTP 公钥束与签名描述符广播（客户端强制校验 SHA-256 信任锚与域根 JWS）<br>其余联邦与 A2A 入口：双向 mTLS 1.3 + `expected_spiffe_id` 精确钉扎<br>`e2e_sync_hook`：平时无 Service/监听，仅在 `e2e` 场景 3B 期间临时创建 `Service/e2e-user-gateway-sync` 并校验随机 `X-LCT-Sync-Token`，结束后立即删除 |
-| **Machine 2** | `beta` (`lctmh-beta`) | `org-beta.io` | `10.242.0.0/16` / `10.98.0.0/16` | `ca_federation`、`directory_federation`、`revocation_federation`、`flight-specialist`、`hotel-specialist-primary`、`hotel-specialist-backup` | `ca_federation` 只读 HTTP + 双向 mTLS 1.3 控制面与 A2A 业务端口 |
-| **Machine 3** | `pay` (`lctmh-pay`) | `org-payment.io` | `10.243.0.0/16` / `10.99.0.0/16` | `ca_federation`、`directory_federation`、`revocation_federation`、`settlement-converger`、`travel-ops-mcp`、`payment-vault-mcp` | `ca_federation` 只读 HTTP + 双向 mTLS 1.3 控制面、A2A 汇聚器与签名 MCP 工具服务（通过 `skill://mcp.travel-ops`、`skill://mcp.payment-vault` 按身份发现） |
+| **Machine 1** | `alpha` (`lctmh-alpha`) | `org-alpha.io` | `10.241.0.0/16` / `10.97.0.0/16` | `ca_federation`、`ca_audit`、`directory_federation`、`revocation_federation`、`orchestrator-alpha`、`e2e_sync_hook` | `ca_federation`：只读 HTTP 公钥束与有界签名描述符同步（零明文审计接口）<br>`ca_audit`：双向 mTLS 1.3 按需拉取 CA 本地签名审计片段（`:8494`）<br>其余联邦与 A2A 入口：双向 mTLS 1.3 + `expected_spiffe_id` 精确钉扎<br>`e2e_sync_hook`：平时无 Service/监听，仅在 `e2e` 场景 3B / `workspace-demo` 4B 期间临时创建 `Service/e2e-user-gateway-sync` 并校验随机 `X-LCT-Sync-Token`，结束后立即删除 |
+| **Machine 2** | `beta` (`lctmh-beta`) | `org-beta.io` | `10.242.0.0/16` / `10.98.0.0/16` | `ca_federation`、`ca_audit`、`directory_federation`（`centralized` 黄页模式下自动省略）、`revocation_federation`、`flight-specialist`、`hotel-specialist-primary`、`hotel-specialist-backup` | `ca_federation` 只读 HTTP + `ca_audit` 双向 mTLS 1.3 + 控制面与 A2A 业务端口双向 mTLS 1.3 |
+| **Machine 3** | `pay` (`lctmh-pay`) | `org-payment.io` | `10.243.0.0/16` / `10.99.0.0/16` | `ca_federation`、`ca_audit`、`directory_federation`（`centralized` 黄页模式下自动省略）、`revocation_federation`、`settlement-converger`、`travel-ops-mcp`、`payment-vault-mcp` | `ca_federation` 只读 HTTP + `ca_audit` 双向 mTLS 1.3 + 双向 mTLS 1.3 控制面、A2A 汇聚器与签名 MCP 工具服务 |
 | **Machine 4** | `audit` (`lctmh-audit`) | `org-audit.io` | `10.244.0.0/16` / `10.100.0.0/16` | `ca_federation`、`audit_collector` | `ca_federation`：只读 HTTP 发布 `audit-ca` X.509 根签名描述符<br>`audit_collector`：无签名密钥（Keyless）TLS 1.3 服务端认证（固定 `spiffe://org-audit.io/ns/lineage-audit/sa/audit-collector`） |
 
 **端口与平台边界说明**：
@@ -154,7 +154,15 @@ org-audit.io sha256:<AUDIT_SPKI_HEX>:keyless
 bash lineage/scripts/multihost.sh trust import anchors.txt
 ```
 
-（也可使用单条命令逐个钉扎：`bash lineage/scripts/multihost.sh trust add <domain> sha256:...`。）
+（也可使用单条命令逐个钉扎：`bash lineage/scripts/multihost.sh trust add <domain> sha256:...`，或对照带外指纹验证拉取：
+```bash
+bash lineage/scripts/multihost.sh trust fetch \
+  --domain org-beta.io \
+  --ip 192.168.1.12 \
+  --port 30100 \
+  --expect sha256:<BETA_SPKI_HEX>:<BETA_JWKS_HEX>
+```
+）
 
 钉扎完成后约 2–5 秒内，4 台机器通过种子与 Gossip 自动验证全网描述符与签名 `AgentCard`（含 MCP 工具卡片），所有 Pod 自动变为 `Ready`（`1/1` 或 `2/2 Running`），并将已验证描述符持久化至 `ConfigMap/lct-learned-descriptors`（后续即使重启也无需再次输入种子）。
 
@@ -215,13 +223,13 @@ bash lineage/scripts/multihost.sh e2e
    ```
 
 ### 5.3 OAuth 2.0 Token Exchange（Keycloak 26.5.2）与 LCT 同机/跨机实证对比（`compare`）
-默认部署（`--sts-engine auto --delegation-mode dual`）会在 Machine 1 (`alpha`) 自动拉起真实 **`quay.io/keycloak/keycloak:26.5.2`** Pod（若低内存机器需跳过 JVM，可在 `deploy` 时传 `--sts-engine lightweight`），并在 `beta`、`pay` 启动轻量级联邦 RFC 8693 STS（自动通过 `SignedDomainDescriptor.locators["oauth_sts"]` 签名广播）：
+自 Milestone 12 起，`deploy` 默认采用零降级安全姿态（`--delegation-mode lct`，故障注入默认关闭）。当需要运行 OAuth 2.0 vs. LCT 双模对比实验（`compare` 或 `workspace-demo` 场景 5）或混沌故障注入验收（`e2e` / `workspace-demo` / `pi-demo`）时，在 `deploy` 时显式附加 `--delegation-mode dual --enable-fault-injection`。Machine 1 (`alpha`) 会自动拉起真实 **`quay.io/keycloak/keycloak:26.5.2`** Pod（若低内存机器需跳过 JVM，可传 `--sts-engine lightweight`），并在 `beta`、`pay` 启动轻量级联邦 RFC 8693 STS（自动通过 `SignedDomainDescriptor.locators["oauth_sts"]` 签名广播）：
 
-1. **四机独立物理部署时同步 `oauth_centralized` 客户端凭据（仅 `oauth_centralized` 需要；`oauth_federated` 与 `lct` 基于已固定 SPIFFE SVID 零密钥拷贝即可运行）**：
+1. **多台独立物理机部署时同步 OAuth 凭据（跨机运行 `compare`、`workspace-demo` 或 `pi-demo` 前必做；`import-creds` 会自动更新本机 `Secret/lct-oauth-credentials` 与 Keycloak Realm 并滚动重启 STS 与各 Sidecar）**：
    ```bash
    # 在 Machine 1 (alpha) 导出 0600 凭据文件：
    bash lineage/scripts/multihost.sh oauth export-creds --output oauth-creds.json
-   # 将 oauth-creds.json 传至 Machine 2 (beta) 与 Machine 3 (pay) 导入：
+   # 将 oauth-creds.json 传至 Machine 2 (beta) 与 Machine 3 (pay) 导入并热生效：
    bash lineage/scripts/multihost.sh oauth import-creds oauth-creds.json
    ```
 2. **在 Machine 1 一键执行六维实证对比（`oauth_centralized` vs. `oauth_federated` vs. `lct` + Hop-0 Keycloak 桥接）**：
@@ -231,28 +239,28 @@ bash lineage/scripts/multihost.sh e2e
    命令会自动输出 Markdown 对比表与脱敏 JSON 指标文件（`m8_protocol_comparison.md` / `.json`）；若 `alpha` 部署在远端机器且无需在对比中途缩放 `alpha-sts` 副本数，可附加 `--skip-sts-partition`。
 
 ### 5.4 对称工作助手平台（Platform v2 / v2.1：`--topology workspace` + 12 场景套件 + 去中心化按需审计）
-除传统四机订票拓扑外，`deploy` 支持一键切换至 **Platform v2.1 对称个人/组织工作助手拓扑**（仅需 `alpha`、`beta`、`pay` 三个业务信任域，内置 `beta-user-gateway` 对称入口与多组织 OIDC `lct_sub` 映射，**无需部署中心化 `audit` 集群**；所有签名审计链存储在各节点本地 `LocalAuditStore`，由 `DistributedAuditor` 按 `task_id` 经 mTLS 1.3 定向拉取重构）：
+除传统四机订票拓扑外，`deploy` 支持一键切换至 **Platform v2.1 对称个人/组织工作助手拓扑**（仅需 `alpha`、`beta`、`pay` 三个业务信任域，内置 `beta-user-gateway` 对称入口、域 CA 强制校验人类 OIDC 令牌 `LCT_REQUIRE_OIDC_USER_TOKEN=true` 与双向 mTLS 1.3 `ca_audit` 端口，**无需部署中心化 `audit` 集群**；若接入云端 OpenAI 兼容大模型，可通过 `--llm-url <url> --llm-model <model> --llm-api-key-file <path>` 安全注入 `Secret/lct-llm-api-key`）：
 
 ```bash
-# 1. 部署对称工作助手网络（--registry-mode centralized 使用 alpha 上的不可信公共黄页；也可传 federated）
+# 1. 部署对称工作助手网络（--registry-mode centralized 使用 alpha 上的不可信公共黄页；演练套件附加 --delegation-mode dual --enable-fault-injection）
 #    单机三集群预演：
-bash lineage/scripts/multihost.sh deploy --roles alpha,beta,pay --topology workspace --registry-mode centralized --wait-all-ready
-#    三台独立物理机部署：
-#    Machine 1: bash lineage/scripts/multihost.sh deploy --roles alpha --topology workspace --registry-mode centralized
-#    Machine 2: bash lineage/scripts/multihost.sh deploy --roles beta  --topology workspace --registry-mode centralized --seed <M1_IP:PORT>
-#    Machine 3: bash lineage/scripts/multihost.sh deploy --roles pay   --topology workspace --registry-mode centralized --seed <M1_IP:PORT>
+bash lineage/scripts/multihost.sh deploy --roles alpha,beta,pay --topology workspace --registry-mode centralized --delegation-mode dual --enable-fault-injection --wait-all-ready
+#    三台独立物理机部署（部署并完成 trust import 后，在 M1 执行 oauth export-creds 并在 M2/M3 执行 oauth import-creds）：
+#    Machine 1: bash lineage/scripts/multihost.sh deploy --roles alpha --topology workspace --registry-mode centralized --delegation-mode dual --enable-fault-injection
+#    Machine 2: bash lineage/scripts/multihost.sh deploy --roles beta  --topology workspace --registry-mode centralized --delegation-mode dual --enable-fault-injection --seed <M1_IP:PORT>
+#    Machine 3: bash lineage/scripts/multihost.sh deploy --roles pay   --topology workspace --registry-mode centralized --delegation-mode dual --enable-fault-injection --seed <M1_IP:PORT>
 
-# 2. 执行完整 11 阶段端到端套件（覆盖金融风控、企业法务采购与医疗隐私聚合全部 12 个目录场景；支持 --scenarios 6,7,8,9,10,11 按需筛选）
+# 2. 执行完整 12 场景端到端套件（覆盖金融风控、企业法务采购与医疗差分隐私聚合全部 12 个场景；支持 --scenarios 6,7,8,9,10,11 按需筛选）
 bash lineage/scripts/multihost.sh workspace-demo --output-dir ./workspace-results
 
-# 3. 无中心收集器按需拉取任意 task_id 的全网签名因果图
+# 3. 无中心收集器按需经双向 mTLS 1.3 拉取任意 task_id 的全网签名因果图
 bash lineage/scripts/multihost.sh audit <task_id> --distributed
 
 # 4. 运行 4 / 12 / 24 节点规模化延迟、级联撤销与去中心化审计基准测试
 bash lineage/scripts/multihost.sh scale-bench --tiers 4,12,24 --output-dir lineage/scale/results
 
-# 5. （可选，Milestone 11）启用真实开源 Node.js Pi 智能体（@mariozechner/pi-agent-core + 本地 qwen2.5:3b / 云端 LLM_BASE_URL）并运行两大异构实证案例
-bash lineage/scripts/multihost.sh deploy --roles alpha,beta,pay --topology workspace --registry-mode centralized --with-pi-agent --wait-all-ready
+# 5. （可选，Milestone 11–12）启用真实开源 Node.js Pi 智能体（@mariozechner/pi-agent-core + 本地 qwen2.5:3b / 云端 LLM_BASE_URL）并运行两大异构实证案例
+bash lineage/scripts/multihost.sh deploy --roles alpha,beta,pay --topology workspace --registry-mode centralized --with-pi-agent --delegation-mode dual --enable-fault-injection --recreate --wait-all-ready
 bash lineage/scripts/multihost.sh pi-demo --output-dir ./pi-results
 ```
 

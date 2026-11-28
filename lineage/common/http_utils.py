@@ -17,7 +17,7 @@ MAX_HEADER_LINE_BYTES = 262144  # 256 KiB bounded header guard for deep MultiPar
 if getattr(http.client, "_MAXLINE", 65536) < MAX_HEADER_LINE_BYTES:
     http.client._MAXLINE = MAX_HEADER_LINE_BYTES
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB max payload guard
-_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9._-]+(?::[0-9]{1,5})?$")
+_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9._-]+(?::[0-9]{1,5})?\Z")
 
 
 def _reject_http_json_constant(constant: str) -> Any:
@@ -386,6 +386,10 @@ class ManagedHTTPService:
                             )
                             return
                         body = self.rfile.read(content_len) if content_len > 0 else b""
+                        try:
+                            self.connection.settimeout(95.0)
+                        except Exception:
+                            pass
                         with outer._lock:
                             snap_pub_origin = outer._public_origin
                             snap_allowed_origins = outer._allowed_origins
@@ -459,24 +463,31 @@ class ManagedHTTPService:
                                 self.send_header(hk, hv)
                     self.end_headers()
                     self.wfile.flush()
-                    if self.command == "HEAD":
+                    try:
+                        if self.command == "HEAD":
+                            return
+                        for item in sse_payload.frames:
+                            if isinstance(item, (bytes, bytearray)):
+                                raw_frame = bytes(item)
+                            elif isinstance(item, str):
+                                txt = item if item.endswith("\n\n") else f"{item.rstrip()}\n\n"
+                                raw_frame = txt.encode("utf-8")
+                            else:
+                                serialized = json.dumps(
+                                    item,
+                                    separators=(",", ":"),
+                                    ensure_ascii=False,
+                                    allow_nan=False,
+                                )
+                                raw_frame = f"data: {serialized}\n\n".encode("utf-8")
+                            self.wfile.write(raw_frame)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
                         return
-                    for item in sse_payload.frames:
-                        if isinstance(item, (bytes, bytearray)):
-                            raw_frame = bytes(item)
-                        elif isinstance(item, str):
-                            txt = item if item.endswith("\n\n") else f"{item.rstrip()}\n\n"
-                            raw_frame = txt.encode("utf-8")
-                        else:
-                            serialized = json.dumps(
-                                item,
-                                separators=(",", ":"),
-                                ensure_ascii=False,
-                                allow_nan=False,
-                            )
-                            raw_frame = f"data: {serialized}\n\n".encode("utf-8")
-                        self.wfile.write(raw_frame)
-                        self.wfile.flush()
+                    finally:
+                        close_fn = getattr(sse_payload.frames, "close", None)
+                        if callable(close_fn):
+                            close_fn()
 
                 def _send_json(
                     self,
@@ -529,6 +540,7 @@ class ManagedHTTPService:
                             tls_sock = active_ssl_ctx.wrap_socket(
                                 request, server_side=True
                             )
+                            tls_sock.settimeout(15.0)
                             request = tls_sock
                         except Exception:
                             try:
@@ -536,6 +548,11 @@ class ManagedHTTPService:
                             except Exception:
                                 pass
                             return
+                    else:
+                        try:
+                            request.settimeout(15.0)
+                        except Exception:
+                            pass
                     super().process_request_thread(request, client_address)
 
             self._server = _TLSReadyServer(
@@ -558,13 +575,15 @@ class ManagedHTTPService:
 
     def stop(self) -> None:
         with self._lock:
-            if self._server is not None:
-                self._server.shutdown()
-                self._server.server_close()
-                self._server = None
-            if self._thread is not None:
-                self._thread.join(timeout=3.0)
-                self._thread = None
+            srv = self._server
+            thr = self._thread
+            self._server = None
+            self._thread = None
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        if thr is not None:
+            thr.join(timeout=3.0)
 
 
 def find_free_port(host: str = "127.0.0.1") -> int:

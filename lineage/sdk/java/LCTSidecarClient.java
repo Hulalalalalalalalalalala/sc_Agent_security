@@ -2,7 +2,9 @@ import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ProxySelector;
@@ -108,16 +110,25 @@ public final class LCTSidecarClient {
         return v == null ? "" : v.trim();
     }
 
+    private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+
     private static String jsonEscape(String s) {
+        if (s == null) {
+            return "";
+        }
         StringBuilder out = new StringBuilder(s.length());
         for (int i = 0; i < s.length(); i++) {
             char ch = s.charAt(i);
             switch (ch) {
                 case '\\' -> out.append("\\\\");
                 case '"' -> out.append("\\\"");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
                 case '\n' -> out.append("\\n");
                 case '\r' -> out.append("\\r");
                 case '\t' -> out.append("\\t");
+                case '\u2028' -> out.append("\\u2028");
+                case '\u2029' -> out.append("\\u2029");
                 default -> {
                     if (ch < 0x20) {
                         out.append(String.format("\\u%04x", (int) ch));
@@ -128,6 +139,21 @@ public final class LCTSidecarClient {
             }
         }
         return out.toString();
+    }
+
+    private static byte[] readBoundedBody(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = in.read(chunk)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                return null;
+            }
+            buf.write(chunk, 0, n);
+        }
+        return buf.toByteArray();
     }
 
     public HttpResponse<String> callMCPTool(
@@ -198,12 +224,21 @@ public final class LCTSidecarClient {
         LCTSidecarClient client = new LCTSidecarClient(secret, sidecarUrl);
 
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 64);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.setExecutor(Executors.newFixedThreadPool(16));
         server.createContext("/healthz", ex -> sendJson(ex, 200, "{\"status\":\"ok\",\"lang\":\"java\"}"));
         server.createContext("/a2a/task", ex -> {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendJson(ex, 405, "{\"error\":\"method_not_allowed\"}");
+                return;
+            }
             String provided = ex.getRequestHeaders().getFirst("X-LCT-Loopback-Auth");
             if (!client.verifyLoopbackHeader(provided)) {
                 sendJson(ex, 403, "{\"error\":\"direct_loopback_bypass_blocked\"}");
+                return;
+            }
+            byte[] reqBytes = readBoundedBody(ex.getRequestBody(), MAX_BODY_BYTES);
+            if (reqBytes == null) {
+                sendJson(ex, 413, "{\"error\":\"payload_too_large\"}");
                 return;
             }
             LCTContext ctx = extractContext(ex.getRequestHeaders());

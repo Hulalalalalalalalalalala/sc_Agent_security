@@ -66,7 +66,7 @@ class TestResilienceProtocols(unittest.TestCase):
 
         directory = AgentDirectoryService(resolver)
         dir_url = directory.start()
-        rev_svc = RevocationService(ca_alpha.issue_workload("/ns/sys/sa/rev"), resolver)
+        rev_svc = RevocationService(ca_alpha.issue_workload("/ns/sys/sa/revocation"), resolver)
         rev_url = rev_svc.start()
         collector = AuditCollectorService(resolver)
         col_url = collector.start()
@@ -174,7 +174,7 @@ class TestResilienceProtocols(unittest.TestCase):
             t0 = mint_root_token(
                 ca_alpha,
                 "task-failover-01",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_coord.spiffe_id,
                 w_coord.jkt,
@@ -263,7 +263,7 @@ class TestResilienceProtocols(unittest.TestCase):
 
         directory = AgentDirectoryService(resolver)
         dir_url = directory.start()
-        rev_svc = RevocationService(ca_alpha.issue_workload("/ns/sys/sa/rev"), resolver)
+        rev_svc = RevocationService(ca_alpha.issue_workload("/ns/sys/sa/revocation"), resolver)
         rev_url = rev_svc.start()
         collector = AuditCollectorService(resolver)
         col_url = collector.start()
@@ -350,7 +350,7 @@ class TestResilienceProtocols(unittest.TestCase):
             t0 = mint_root_token(
                 ca_alpha,
                 "task-skip-01",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_a.spiffe_id,
                 w_a.jkt,
@@ -396,7 +396,7 @@ class TestResilienceProtocols(unittest.TestCase):
             t_unrelated = mint_root_token(
                 ca_alpha,
                 "task-rogue",
-                "user:mallory",
+                "user:mallory@org-alpha.io",
                 w_drv.jkt,
                 w_b1.spiffe_id,
                 w_b1.jkt,

@@ -33,6 +33,7 @@ import uuid
 
 import httpx
 
+from lineage.audit.logger import AuditIngestError, LocalAuditStore
 from lineage.common.crypto import (
     CryptoError,
     KeyPair,
@@ -43,7 +44,7 @@ from lineage.common.crypto import (
     sha256_hex,
 )
 from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
-from lineage.identity.spiffe import IdentityError
+from lineage.identity.spiffe import IdentityError, SpiffeId
 from lineage.identity.trust_bundle import TrustBundleResolver
 from lineage.oauth_sts.keycloak_realm import (
     DEFAULT_FLAT_OAUTH_SCOPES,
@@ -52,6 +53,7 @@ from lineage.oauth_sts.keycloak_realm import (
     STANDARD_OAUTH_CLIENT_IDS,
     spiffe_id_to_oauth_client_id,
 )
+from lineage.protocol.dpop import JTIReplayCache
 
 GRANT_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
@@ -120,12 +122,15 @@ class OAuthSTSService:
         self._client_secrets: Dict[str, str] = dict(client_secrets or {})
         self.allow_multi_domain_principals = bool(allow_multi_domain_principals)
         self._credentials_file = str(credentials_file).strip() if credentials_file else None
-        self._credentials_mtime: float = -1.0
+        self._credentials_mtime_ns: int = -1
+        self._credentials_sha256: str = ""
         self.spiffe_trust_resolver = spiffe_trust_resolver
         self._peer_sts_jwks_urls_provider = peer_sts_jwks_Urls_provider
         self._peer_issuer_aliases_provider = peer_issuer_aliases_provider
 
         self._lock = threading.RLock()
+        self._assertion_replay_cache = JTIReplayCache(ttl_seconds=120.0)
+        self._audit_auth_store = LocalAuditStore(allow_task_participant_query=False)
         self._revoked_jtis: "OrderedDict[str, float]" = OrderedDict()
         self._issued_tokens_meta: Dict[str, Dict[str, Any]] = {}
         self._peer_jwks_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -160,21 +165,32 @@ class OAuthSTSService:
                 return f"{scheme}://{host_hdr}/realms/{self.realm}"
         return f"{self.http.base_url}/realms/{self.realm}"
 
-    def _maybe_reload_credentials_file(self) -> None:
+    def _maybe_reload_credentials_file(self, force: bool = False) -> None:
         if not self._credentials_file or not os.path.isfile(self._credentials_file):
             return
         try:
             st = os.stat(self._credentials_file)
-            if st.st_mtime == self._credentials_mtime:
+            if not force and st.st_mtime_ns == self._credentials_mtime_ns:
                 return
-            with open(self._credentials_file, "r", encoding="utf-8") as fh:
-                doc = json.load(fh)
+            with open(self._credentials_file, "rb") as fh:
+                raw_bytes = fh.read()
+            digest = sha256_hex(raw_bytes)
+            if not force and digest == self._credentials_sha256:
+                with self._lock:
+                    self._credentials_mtime_ns = st.st_mtime_ns
+                return
+            doc = json.loads(raw_bytes.decode("utf-8"))
             with self._lock:
                 if isinstance(doc.get("users"), Mapping):
-                    self._user_passwords.update({str(k): str(v) for k, v in doc["users"].items()})
+                    self._user_passwords = {
+                        str(k): str(v) for k, v in doc["users"].items()
+                    }
                 if isinstance(doc.get("clients"), Mapping):
-                    self._client_secrets.update({str(k): str(v) for k, v in doc["clients"].items()})
-                self._credentials_mtime = st.st_mtime
+                    self._client_secrets = {
+                        str(k): str(v) for k, v in doc["clients"].items()
+                    }
+                self._credentials_mtime_ns = st.st_mtime_ns
+                self._credentials_sha256 = digest
         except Exception:
             pass
 
@@ -234,6 +250,24 @@ class OAuthSTSService:
         jwk["use"] = "sig"
         return {"keys": [jwk]}
 
+    def _expected_token_audiences(self, req: HTTPRequestContext) -> set[str]:
+        iss_req = self.realm_issuer(req).rstrip("/")
+        iss_local = f"{self.http.base_url.rstrip('/')}/realms/{self.realm}"
+        out = {
+            iss_req,
+            f"{iss_req}/protocol/openid-connect/token",
+            iss_local,
+            f"{iss_local}/protocol/openid-connect/token",
+            f"sts:{self.trust_domain}",
+        }
+        host_hdr = (req.header("Host") or "").strip()
+        if host_hdr:
+            scheme = "https" if req.tls_version else "http"
+            iss_host = f"{scheme}://{host_hdr}/realms/{self.realm}".rstrip("/")
+            out.add(iss_host)
+            out.add(f"{iss_host}/protocol/openid-connect/token")
+        return out
+
     def _authenticate_client(
         self, req: HTTPRequestContext, form: Mapping[str, str]
     ) -> Tuple[str, str]:
@@ -246,13 +280,69 @@ class OAuthSTSService:
         ):
             if self.spiffe_trust_resolver is None:
                 raise OAuthSTSError("spiffe_assertion_verifier_not_configured")
+            # STRICT PoP REQUIREMENT (`[CRIT-03]`): Bare public `workload_svid` strings (`AgentCard`)
+            # are REJECTED! Callers MUST present a private-key-signed `lct-client-assertion+jwt` PoP
+            # JWS carrying `svid` in the JWS header (or `client_svid` form field) and signed by `cnf.jwk`!
             try:
-                claims = self.spiffe_trust_resolver.verify_workload_svid(assertion)
-            except IdentityError as exc:
-                raise OAuthSTSError(f"invalid_spiffe_client_assertion: {exc}") from exc
-            spiffe_sub = str(claims["sub"])
-            cid = form.get("client_id", "").strip() or spiffe_id_to_oauth_client_id(spiffe_sub)
-            return cid, spiffe_sub
+                hdr, _, _, _ = jws_parse_unverified(assertion)
+            except CryptoError as exc:
+                raise OAuthSTSError(f"malformed_client_assertion:{exc}") from exc
+            if str(hdr.get("typ") or "") != "lct-client-assertion+jwt":
+                raise OAuthSTSError(
+                    "spiffe_pop_client_assertion_required: bare workload_svid without private-key PoP is forbidden"
+                )
+            svid_tok = str(hdr.get("svid") or form.get("client_svid") or "").strip()
+            if not svid_tok:
+                raise OAuthSTSError("missing_svid_in_client_assertion")
+            try:
+                svid_claims = self.spiffe_trust_resolver.verify_workload_svid(svid_tok)
+                spiffe_sub = SpiffeId.parse(str(svid_claims["sub"])).uri
+                caller_jwk = svid_claims["cnf"]["jwk"]
+                _, pop_claims = jws_verify_compact(
+                    assertion,
+                    caller_jwk,
+                    expected_typ="lct-client-assertion+jwt",
+                )
+            except (IdentityError, CryptoError, KeyError, TypeError) as exc:
+                raise OAuthSTSError(f"invalid_spiffe_client_assertion:{exc}") from exc
+
+            now_ts = time.time()
+            pop_iss = str(pop_claims.get("iss") or "").strip()
+            pop_sub = str(pop_claims.get("sub") or "").strip()
+            if pop_iss != spiffe_sub or pop_sub != spiffe_sub:
+                raise OAuthSTSError("client_assertion_subject_mismatch")
+            pop_iat = require_finite_timestamp(pop_claims.get("iat"), "client_assertion.iat")
+            pop_exp = require_finite_timestamp(pop_claims.get("exp"), "client_assertion.exp")
+            if pop_iat > now_ts + 30.0 or pop_exp <= now_ts - 2.0 or (pop_exp - pop_iat) > 65.0:
+                raise OAuthSTSError("client_assertion_expired_or_ttl_exceeded")
+            raw_aud = pop_claims.get("aud")
+            aud_set = (
+                {raw_aud.rstrip("/")}
+                if isinstance(raw_aud, str) and raw_aud.strip()
+                else (
+                    {str(x).rstrip("/") for x in raw_aud if str(x).strip()}
+                    if isinstance(raw_aud, list)
+                    else set()
+                )
+            )
+            allowed_auds = self._expected_token_audiences(req)
+            if not aud_set or not (aud_set & allowed_auds):
+                raise OAuthSTSError(
+                    f"client_assertion_audience_mismatch:{sorted(aud_set)}"
+                )
+            pop_jti = str(pop_claims.get("jti") or "").strip()
+            if not pop_jti or not self._assertion_replay_cache.check_and_record(
+                f"{spiffe_sub}:{pop_jti}", now=now_ts
+            ):
+                raise OAuthSTSError("client_assertion_jti_replayed_or_missing")
+
+            derived_cid = spiffe_id_to_oauth_client_id(spiffe_sub)
+            explicit_cid = form.get("client_id", "").strip()
+            if explicit_cid and explicit_cid != derived_cid:
+                raise OAuthSTSError(
+                    f"client_id_mismatch_with_spiffe_assertion:{explicit_cid}!={derived_cid}"
+                )
+            return derived_cid, spiffe_sub
 
         basic = _extract_basic_client_creds(req.header("Authorization"))
         if basic is not None:
@@ -264,7 +354,8 @@ class OAuthSTSService:
         self._maybe_reload_credentials_file()
         if not cid or not csec:
             raise OAuthSTSError("missing_client_credentials")
-        expected = self._client_secrets.get(cid)
+        with self._lock:
+            expected = self._client_secrets.get(cid)
         if not expected or not hmac.compare_digest(
             csec.encode("utf-8"), expected.encode("utf-8")
         ):
@@ -338,10 +429,16 @@ class OAuthSTSService:
         scope: str,
         lct_sub: Optional[str] = None,
         act: Optional[Dict[str, Any]] = None,
+        federated_upstream_iss: Optional[str] = None,
+        max_exp: Optional[int] = None,
         typ: str = "JWT",
     ) -> Tuple[str, Dict[str, Any]]:
         now_ts = int(time.time())
         exp_ts = now_ts + int(self.token_ttl_seconds)
+        if max_exp is not None:
+            exp_ts = min(exp_ts, int(max_exp))
+        if exp_ts <= now_ts:
+            exp_ts = now_ts + 1
         jti = str(uuid.uuid4())
         claims: Dict[str, Any] = {
             "jti": jti,
@@ -358,6 +455,8 @@ class OAuthSTSService:
             claims["lct_sub"] = lct_sub
         if act is not None:
             claims["act"] = act
+        if federated_upstream_iss:
+            claims["federated_upstream_iss"] = federated_upstream_iss
         jwt_str = jws_sign_compact(claims, self.keypair, typ=typ)
         with self._lock:
             if len(self._issued_tokens_meta) >= 4096:
@@ -393,6 +492,40 @@ class OAuthSTSService:
             )
 
         if req.method == "GET" and path == "/v1/sts/exchange-logs":
+            basic_auth = _extract_basic_client_creds(req.header("Authorization"))
+            authed_logs = False
+            if basic_auth is not None:
+                self._maybe_reload_credentials_file()
+                b_cid, b_sec = basic_auth
+                with self._lock:
+                    exp_s = self._client_secrets.get(b_cid)
+                if exp_s and hmac.compare_digest(b_sec.encode("utf-8"), exp_s.encode("utf-8")):
+                    authed_logs = True
+                else:
+                    return 403, {"error": "invalid_client_credentials"}, {}
+            elif req.header("X-LCT-Audit-Mode") and req.header("X-LCT-Audit-Auth"):
+                if self.spiffe_trust_resolver is None:
+                    return 403, {"error": "spiffe_trust_resolver_not_configured"}, {}
+                try:
+                    self._audit_auth_store.authorize_read_query(
+                        req,
+                        self.spiffe_trust_resolver,
+                        require_task_id=False,
+                    )
+                    authed_logs = True
+                except PermissionError as exc:
+                    return 401, {"error": "sts_logs_auth_required", "detail": str(exc)}, {}
+                except (AuditIngestError, ValueError) as exc:
+                    return 403, {"error": "unauthorized_sts_auditor", "detail": str(exc)}, {}
+            if not authed_logs:
+                return (
+                    401,
+                    {
+                        "error": "sts_logs_auth_required",
+                        "detail": "GET /v1/sts/exchange-logs requires authenticated auditor or client credentials",
+                    },
+                    {},
+                )
             with self._lock:
                 logs_copy = list(self._exchange_logs)
             return (
@@ -452,7 +585,8 @@ class OAuthSTSService:
                 self._maybe_reload_credentials_file()
                 username = form.get("username", "").strip()
                 password = form.get("password", "")
-                expected_pw = self._user_passwords.get(username)
+                with self._lock:
+                    expected_pw = self._user_passwords.get(username)
                 if not username or not expected_pw or not hmac.compare_digest(
                     password.encode("utf-8"), expected_pw.encode("utf-8")
                 ):
@@ -567,12 +701,51 @@ class OAuthSTSService:
                         {},
                     )
 
+                # Verify calling `client_id` is an authorized presenter (`aud` or `azp`) of `subject_token`
+                raw_subj_aud = subj_claims.get("aud")
+                subj_aud_set = (
+                    {raw_subj_aud}
+                    if isinstance(raw_subj_aud, str) and raw_subj_aud.strip()
+                    else (
+                        {str(x) for x in raw_subj_aud if str(x).strip()}
+                        if isinstance(raw_subj_aud, list)
+                        else set()
+                    )
+                )
+                subj_azp = str(subj_claims.get("azp") or "").strip()
+                allowed_presenters = set(subj_aud_set)
+                if subj_azp:
+                    allowed_presenters.add(subj_azp)
+                if allowed_presenters and client_id not in allowed_presenters:
+                    return (
+                        400,
+                        {
+                            "error": "invalid_grant",
+                            "error_description": f"Caller client_id {client_id!r} is not an authorized audience/azp of subject_token",
+                        },
+                        {},
+                    )
+
                 # Optional RFC 8693 `actor_token`
                 actor_tok = form.get("actor_token", "").strip()
+                actor_tok_type = form.get("actor_token_type", "").strip()
                 explicit_actor_sub: Optional[str] = None
                 if actor_tok:
+                    if actor_tok_type not in (
+                        TOKEN_TYPE_ACCESS,
+                        TOKEN_TYPE_ID,
+                        CLIENT_ASSERTION_JWT_SPIFFE,
+                    ):
+                        return (
+                            400,
+                            {
+                                "error": "invalid_request",
+                                "error_description": "Missing or unsupported actor_token_type for actor_token",
+                            },
+                            {},
+                        )
                     try:
-                        if self.spiffe_trust_resolver is not None:
+                        if actor_tok_type == CLIENT_ASSERTION_JWT_SPIFFE and self.spiffe_trust_resolver is not None:
                             act_svid = self.spiffe_trust_resolver.verify_workload_svid(actor_tok)
                             explicit_actor_sub = str(act_svid["sub"])
                         else:
@@ -613,6 +786,11 @@ class OAuthSTSService:
                 sub_val = str(subj_claims.get("sub") or "")
                 pref_user = str(subj_claims.get("preferred_username") or sub_val)
                 lct_sub_val = str(subj_claims.get("lct_sub") or "").strip() or None
+                subj_exp_int = int(require_finite_timestamp(subj_claims.get("exp"), "exp"))
+                orig_fed_iss = str(
+                    subj_claims.get("federated_upstream_iss") or subj_claims.get("iss") or ""
+                ).rstrip("/")
+                fed_iss_claim = orig_fed_iss if orig_fed_iss and orig_fed_iss != iss.rstrip("/") else None
                 ex_jwt, ex_claims = self._mint_jwt(
                     issuer=iss,
                     sub=sub_val,
@@ -622,6 +800,8 @@ class OAuthSTSService:
                     scope=out_scope,
                     lct_sub=lct_sub_val,
                     act=new_act,
+                    federated_upstream_iss=fed_iss_claim,
+                    max_exp=subj_exp_int,
                 )
                 with self._lock:
                     self._exchange_logs.append(
@@ -646,7 +826,7 @@ class OAuthSTSService:
                         "access_token": ex_jwt,
                         "issued_token_type": TOKEN_TYPE_ACCESS,
                         "token_type": "Bearer",
-                        "expires_in": int(self.token_ttl_seconds),
+                        "expires_in": max(1, int(ex_claims["exp"]) - int(ex_claims["iat"])),
                         "scope": out_scope,
                     },
                     {},

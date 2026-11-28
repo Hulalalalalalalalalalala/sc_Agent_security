@@ -30,12 +30,13 @@ resolve_python() {
     "${REPO_ROOT}/.venv/bin/python3" \
     "${REPO_ROOT}/src/cortex/authbridge/venv/bin/python3" \
     "$(command -v python3 2>/dev/null || true)"; do
-    if [[ -n "${cand}" && -x "${cand}" ]]; then
+    if [[ -n "${cand}" && -x "${cand}" ]] && "${cand}" -c "import cryptography, httpx, yaml" >/dev/null 2>&1; then
       echo "${cand}"
       return
     fi
   done
-  echo "python3"
+  echo "ERROR: No Python 3.11+ interpreter with cryptography, httpx, and PyYAML found. Run: bash lineage/scripts/setup_deps.sh" >&2
+  exit 1
 }
 
 if [[ $# -lt 1 ]]; then
@@ -56,7 +57,7 @@ Subcommands:
   fault             Inject/heal faults (--kill/--restore hotel-primary, --partition/--heal)
   e2e               Run scenarios 1, 2A, 2B, 3A, 3B, 4, 5, 6 (auto-fault local or operator prompt)
   compare           Run 6-dimension empirical comparison (oauth_centralized vs oauth_federated vs lct)
-  workspace-demo    Run Platform v2 symmetric peer Workspace Assistant suite (all 5 scenarios + DistributedAuditor)
+  workspace-demo    Run Platform v2.1 symmetric peer Workspace Assistant suite (all 12 scenarios + DistributedAuditor)
   pi-demo           Run Milestone 11 Real-World Open-Source Pi Agent (qwen2.5:3b / cloud LLM) 2-Case-Study suite
   scale-bench       Run 4/12/24-peer distributed scaling & decentralized audit benchmark
   oauth             Export/import OAuth 2.0 client credentials across machines (`export-creds`, `import-creds`)

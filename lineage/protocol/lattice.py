@@ -114,13 +114,18 @@ class PermissionLattice:
                 raise LatticeError(f"max_amount must be finite and >= 0, got {self.max_amount!r}")
             object.__setattr__(self, "max_amount", float(self.max_amount))
 
-        if isinstance(self.numeric_bounds, Mapping):
-            nb_items = sorted((str(k), float(v)) for k, v in self.numeric_bounds.items())
-        else:
-            nb_items = sorted((str(k), float(v)) for k, v in self.numeric_bounds)
-        for k, v in nb_items:
-            if not k or not _is_valid_number(v) or v < 0.0:
-                raise LatticeError(f"Invalid numeric_bound {k!r}={v!r}")
+        raw_nb = (
+            list(self.numeric_bounds.items())
+            if isinstance(self.numeric_bounds, Mapping)
+            else list(self.numeric_bounds)
+        )
+        nb_items: List[Tuple[str, float]] = []
+        for k, v in raw_nb:
+            key_str = str(k)
+            if not key_str or not _is_valid_number(v) or float(v) < 0.0:
+                raise LatticeError(f"Invalid numeric_bound {key_str!r}={v!r}")
+            nb_items.append((key_str, float(v)))
+        nb_items.sort()
         object.__setattr__(self, "numeric_bounds", tuple(nb_items))
 
         if self.allowed_scopes is not None and not isinstance(self.allowed_scopes, frozenset):
@@ -159,11 +164,17 @@ class PermissionLattice:
         param_whitelist: Optional[Mapping[str, Iterable[str]]] = None,
         max_calls: int = 100,
     ) -> "PermissionLattice":
+        checked_nb: List[Tuple[str, float]] = []
+        for k, v in (numeric_bounds or {}).items():
+            if not _is_valid_number(v):
+                raise LatticeError(f"Invalid numeric_bound {k!r}={v!r}")
+            checked_nb.append((str(k), float(v)))
+        checked_nb.sort()
         return cls(
             tools=frozenset(tools),
             methods=frozenset(methods),
             max_amount=max_amount,
-            numeric_bounds=tuple(sorted((k, float(v)) for k, v in (numeric_bounds or {}).items())),
+            numeric_bounds=tuple(checked_nb),
             allowed_scopes=frozenset(allowed_scopes) if allowed_scopes is not None else None,
             allowed_targets=frozenset(allowed_targets) if allowed_targets is not None else None,
             param_whitelist=tuple(
@@ -411,6 +422,12 @@ class PermissionLattice:
         if self.allowed_targets is not None:
             if len(self.allowed_targets) == 0:
                 return False, "allowed_targets is empty"
+            imp_target = _IMPLICIT_TOOL_TARGETS.get(tool or "")
+            if imp_target is not None and imp_target not in self.allowed_targets:
+                return (
+                    False,
+                    f"implicit target {imp_target!r} for tool {tool!r} not in allowed_targets {sorted(self.allowed_targets)}",
+                )
             found_target_arg = False
             for tkey in ("target", "targets", "required_targets"):
                 if tkey in args:
@@ -429,19 +446,16 @@ class PermissionLattice:
                             False,
                             f"requested {tkey}={t_items} not in allowed_targets {sorted(self.allowed_targets)}",
                         )
-            if not found_target_arg:
-                imp_target = _IMPLICIT_TOOL_TARGETS.get(tool or "")
-                if imp_target is not None:
-                    if imp_target not in self.allowed_targets:
+                    if imp_target is not None and any(x != imp_target for x in t_items):
                         return (
                             False,
-                            f"implicit target {imp_target!r} for tool {tool!r} not in allowed_targets {sorted(self.allowed_targets)}",
+                            f"parameter {tkey!r}={t_items} conflicts with implicit target {imp_target!r} of tool {tool!r}",
                         )
-                elif (tool or "") in _EXPLICIT_TARGET_TOOLS:
-                    return (
-                        False,
-                        f"tool {tool!r} requires explicit target under allowed_targets {sorted(self.allowed_targets)}",
-                    )
+            if not found_target_arg and imp_target is None and (tool or "") in _EXPLICIT_TARGET_TOOLS:
+                return (
+                    False,
+                    f"tool {tool!r} requires explicit target under allowed_targets {sorted(self.allowed_targets)}",
+                )
 
         # 5. Check param_whitelist constraints (and reject omission for constrained schema params)
         for pkey, allowed_vals in self.param_whitelist:
@@ -504,18 +518,26 @@ class PermissionLattice:
 
         scopes_raw = raw.get("allowed_scopes")
         targets_raw = raw.get("allowed_targets")
+        checked_nb_dict: Dict[str, float] = {}
+        for k, v in nb_raw.items():
+            if not _is_valid_number(v):
+                raise LatticeError(f"Invalid numeric_bound {k!r}={v!r}")
+            checked_nb_dict[str(k)] = float(v)
+        raw_max_calls = raw.get("max_calls", 100)
+        if isinstance(raw_max_calls, bool) or not isinstance(raw_max_calls, int):
+            raise LatticeError(f"max_calls must be a non-negative integer, got {raw_max_calls!r}")
 
         return cls.create(
             tools=[str(x) for x in tools],
             methods=[str(x) for x in methods],
             max_amount=raw.get("max_amount"),
-            numeric_bounds={str(k): float(v) for k, v in nb_raw.items()},
+            numeric_bounds=checked_nb_dict,
             allowed_scopes=[str(s) for s in scopes_raw] if scopes_raw is not None else None,
             allowed_targets=[str(t) for t in targets_raw] if targets_raw is not None else None,
             param_whitelist={
                 str(k): [str(v) for v in vals] for k, vals in pw_raw.items()
             },
-            max_calls=int(raw.get("max_calls", 100)),
+            max_calls=raw_max_calls,
         )
 
 

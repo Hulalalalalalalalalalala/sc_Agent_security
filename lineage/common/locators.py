@@ -27,7 +27,7 @@ DEFAULT_ALLOWED_LOCATOR_CIDRS: Tuple[str, ...] = (
 MAX_BOOTSTRAP_SEEDS: int = 32
 
 ALLOWED_TRANSPORTS: Tuple[str, ...] = ("mtls-tcp", "tls-tcp", "http-ro")
-_STRICT_IPV4_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$")
+_STRICT_IPV4_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}\Z")
 
 
 class LocatorError(Exception):

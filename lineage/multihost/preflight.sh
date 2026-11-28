@@ -43,7 +43,11 @@ BASE_PORT=""
 PORT_OVERRIDES=()
 LLM_URL="http://host.docker.internal:11434/v1"
 LLM_MODEL="qwen2.5:3b"
+PI_LLM_MODEL="${LCT_PI_LLM_MODEL:-}"
+WITH_PI_AGENT="false"
+LLM_API_KEY_FILE=""
 TOPOLOGY="travel"
+REGISTRY_MODE="federated"
 SKIP_LLM_CHECK="false"
 REQUIRE_PEERS_UP="false"
 
@@ -54,6 +58,8 @@ Usage:
     --roles alpha|beta|pay|audit|all \
     [--seed <peer_ip:port>]... \
     [--advertise-ip <LAN_IPv4>] \
+    [--topology travel|workspace] [--registry-mode federated|centralized] \
+    [--with-pi-agent] [--pi-llm-model qwen2.5:3b] [--llm-api-key-file <path>] \
     [--base-port <30000..32700>] [--port-override <slot=port>]... \
     [--llm-url http://host.docker.internal:11434/v1] [--llm-model qwen2.5:3b] \
     [--skip-llm-check] [--require-peers-up]
@@ -69,7 +75,11 @@ while [[ $# -gt 0 ]]; do
     --port-override) PORT_OVERRIDES+=("${2:-}"); shift 2 ;;
     --llm-url) LLM_URL="${2:-}"; shift 2 ;;
     --llm-model) LLM_MODEL="${2:-}"; shift 2 ;;
+    --pi-llm-model) PI_LLM_MODEL="${2:-}"; shift 2 ;;
+    --with-pi-agent) WITH_PI_AGENT="true"; shift ;;
+    --llm-api-key-file) LLM_API_KEY_FILE="${2:-}"; shift 2 ;;
     --topology) TOPOLOGY="${2:-}"; shift 2 ;;
+    --registry-mode) REGISTRY_MODE="${2:-}"; shift 2 ;;
     --skip-llm-check) SKIP_LLM_CHECK="true"; shift ;;
     --require-peers-up) REQUIRE_PEERS_UP="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -95,7 +105,10 @@ DETECTED_JSON="$("${PY_BIN}" "${SCRIPT_DIR}/locator-agent.py" "${DETECT_ARGS[@]}
 DETECTED_SUMMARY="$("${PY_BIN}" -c "import json,sys; d=json.loads(sys.argv[1])['locators']; print(', '.join(f\"{x['host']} ({x['source']}, prio={x['priority']})\" for x in d))" "${DETECTED_JSON}")"
 
 # 2. Dynamic local NodePort allocation & conflict check
-ALLOC_ARGS=(allocate-ports --roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --check-host-free)
+ALLOC_ARGS=(allocate-ports --roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" --check-host-free)
+if [[ "${WITH_PI_AGENT}" == "true" ]]; then
+  ALLOC_ARGS+=(--with-pi-agent)
+fi
 if [[ -n "${BASE_PORT}" ]]; then
   ALLOC_ARGS+=(--base-port "${BASE_PORT}")
 fi
@@ -130,33 +143,97 @@ DOCKER_CPU_MEM="$(docker info --format 'CPUs={{.NCPU}} MemBytes={{.MemTotal}}' 2
 echo "  [OK] Docker     : daemon reachable (${DOCKER_CPU_MEM})"
 echo "  [OK] Ports      : local NodePorts verified conflict-free on 0.0.0.0"
 
-# 4. Ollama LLM check (needed for alpha/beta/pay agent roles unless --skip-llm-check)
+# 4. Ollama / OpenAI-compatible LLM check (needed for alpha/beta/pay agent roles unless --skip-llm-check)
 NEEDS_LLM="false"
+HAS_ALPHA="false"
 for r in ${ROLES_LIST}; do
   if [[ "${r}" == "alpha" || "${r}" == "beta" || "${r}" == "pay" ]]; then
     NEEDS_LLM="true"
   fi
+  if [[ "${r}" == "alpha" ]]; then
+    HAS_ALPHA="true"
+  fi
 done
 if [[ "${NEEDS_LLM}" == "true" && "${SKIP_LLM_CHECK}" != "true" ]]; then
-  HOST_TEST_LLM_URL="${LLM_URL/host.docker.internal/127.0.0.1}"
-  HOST_MODELS_URL="${HOST_TEST_LLM_URL%/}/models"
-  if ! "${PY_BIN}" - "${HOST_MODELS_URL}" "${LLM_MODEL}" <<'PYEOF'
-import sys, httpx
-url, model = sys.argv[1], sys.argv[2]
-with httpx.Client(timeout=4.0, trust_env=False) as client:
-    r = client.get(url)
-r.raise_for_status()
-models = [m.get("id", "") for m in r.json().get("data", [])]
-if model not in models and f"{model}:latest" not in models:
-    print(f"WARN: Ollama reachable at {url}, but model {model!r} not in {models}", file=sys.stderr)
+  PREFLIGHT_API_KEY="${LCT_LLM_API_KEY:-${LLM_API_KEY:-}}"
+  if [[ -n "${LLM_API_KEY_FILE}" ]]; then
+    if [[ ! -r "${LLM_API_KEY_FILE}" ]]; then
+      echo "[FAIL] --llm-api-key-file '${LLM_API_KEY_FILE}' does not exist or is not readable." >&2
+      exit 1
+    fi
+    PREFLIGHT_API_KEY="$(tr -d '\r\n' < "${LLM_API_KEY_FILE}")"
+  fi
+  WANT_MODELS="${LLM_MODEL}"
+  if [[ "${WITH_PI_AGENT}" == "true" && "${HAS_ALPHA}" == "true" && -n "${PI_LLM_MODEL}" && "${PI_LLM_MODEL}" != "${LLM_MODEL}" ]]; then
+    WANT_MODELS="${LLM_MODEL},${PI_LLM_MODEL}"
+  fi
+  if ! LCT_PREFLIGHT_API_KEY="${PREFLIGHT_API_KEY}" "${PY_BIN}" - "${LLM_URL}" "${WANT_MODELS}" "${DETECTED_JSON}" <<'PYEOF'
+import json, os, re, subprocess, sys, httpx
+
+raw_url, want_csv, detected_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+api_key = os.environ.get("LCT_PREFLIGHT_API_KEY", "").strip()
+headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+want_models = [m.strip() for m in want_csv.split(",") if m.strip()]
+
+candidates = []
+def _add_base(b: str) -> None:
+    u = f"{b.rstrip('/')}/models"
+    if u not in candidates:
+        candidates.append(u)
+
+if "host.docker.internal" in raw_url:
+    _add_base(raw_url.replace("host.docker.internal", "127.0.0.1"))
+    _add_base(raw_url)
+    # WSL2 fallback: probe Windows host gateway / primary detected LAN IP so Windows-side Ollama works seamlessly
+    try:
+        rt = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True, timeout=1.5)
+        m = re.search(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)\b", rt.stdout or "")
+        if m:
+            _add_base(raw_url.replace("host.docker.internal", m.group(1)))
+    except Exception:
+        pass
+    try:
+        locs = json.loads(detected_raw).get("locators") or []
+        if locs and locs[0].get("host"):
+            _add_base(raw_url.replace("host.docker.internal", str(locs[0]["host"])))
+    except Exception:
+        pass
+else:
+    _add_base(raw_url)
+
+last_err = ""
+models = None
+ok_url = ""
+for cand in candidates:
+    try:
+        with httpx.Client(timeout=4.0, trust_env=False) as client:
+            r = client.get(cand, headers=headers)
+        r.raise_for_status()
+        models = [str(m.get("id", "")) for m in (r.json().get("data") or [])]
+        ok_url = cand
+        break
+    except Exception as exc:
+        last_err = f"{cand}: {type(exc).__name__}: {exc}"
+
+if models is None:
+    print(f"WARN: LLM /models unreachable ({last_err})", file=sys.stderr)
+    sys.exit(2)
+
+missing = [
+    wm for wm in want_models
+    if wm not in models and f"{wm}:latest" not in models
+]
+if missing:
+    print(f"WARN: LLM reachable at {ok_url}, but model(s) {missing!r} not in {models}", file=sys.stderr)
     sys.exit(3)
+print(ok_url)
 PYEOF
   then
-    echo "[FAIL] Ollama endpoint '${HOST_MODELS_URL}' or model '${LLM_MODEL}' is not ready." >&2
-    echo "       Start Ollama (`ollama serve`) and ensure `ollama pull ${LLM_MODEL}` has completed." >&2
+    echo "[FAIL] LLM endpoint '${LLM_URL}' or model(s) '${WANT_MODELS}' not ready." >&2
+    printf "       Start Ollama ('ollama serve') and ensure 'ollama pull %s' has completed (or pass --llm-api-key-file for cloud APIs).\n" "${LLM_MODEL}" >&2
     exit 1
   fi
-  echo "  [OK] LLM        : ${HOST_MODELS_URL} reachable with model '${LLM_MODEL}'"
+  echo "  [OK] LLM        : endpoint reachable with model(s) '${WANT_MODELS}'"
 fi
 
 # 5. Optional Seed TCP reachability & RFC 9110 HTTP Date clock-skew check

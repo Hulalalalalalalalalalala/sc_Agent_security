@@ -1,0 +1,25 @@
+# Root .dockerignore for lean, zero-secret LCT & Pi-Agent container builds
+.git
+.github
+.tools
+.venv
+venv
+**/venv
+**/.venv
+src
+paper
+lab
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.DS_Store
+lineage/k8s/runs
+lineage/reviews
+*.log
+*.tar
+*.tgz

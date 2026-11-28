@@ -418,8 +418,9 @@ test("M11 Round-2 regressions: cumulative max_turns, timeout across follow-ups, 
 
     // 3. `createLoopbackAgentServer` > 2 MiB payload -> 413
     const huge = JSON.stringify({ pad: "x".repeat(2 * 1024 * 1024 + 1024) });
-    const status413 = await new Promise((resolve) => {
+    const status413 = await new Promise((resolve, reject) => {
       const u = new URL("/a2a/task", sdkSrv.url);
+      let settled = false;
       const req = http.request(
         {
           hostname: u.hostname,
@@ -433,10 +434,22 @@ test("M11 Round-2 regressions: cumulative max_turns, timeout across follow-ups, 
         },
         (res) => {
           res.resume();
-          resolve(res.statusCode);
+          if (!settled) {
+            settled = true;
+            resolve(res.statusCode);
+          }
         }
       );
-      req.on("error", () => resolve(413));
+      req.on("error", (err) => {
+        if (settled) return;
+        if (err && (err.code === "ECONNRESET" || err.code === "EPIPE")) {
+          settled = true;
+          resolve(413);
+          return;
+        }
+        settled = true;
+        reject(err);
+      });
       req.write(huge);
       req.end();
     });

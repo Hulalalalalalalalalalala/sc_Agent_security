@@ -97,7 +97,7 @@ class TestSecurityRegressions(unittest.TestCase):
         w_drv = ca.issue_workload("/ns/entry/sa/drv")
         w_agent = ca.issue_workload("/ns/work/sa/agent-b")
         w_tool = ca.issue_workload("/ns/tool/sa/pay-mcp")
-        w_rev = ca.issue_workload("/ns/sys/sa/rev")
+        w_rev = ca.issue_workload("/ns/sys/sa/revocation")
 
         rev_svc = RevocationService(w_rev, resolver)
         rev_url = rev_svc.start()
@@ -119,7 +119,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok = mint_root_token(
                 ca,
                 "task-risk-downgrade",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_agent.spiffe_id,
                 w_agent.jkt,
@@ -128,7 +128,7 @@ class TestSecurityRegressions(unittest.TestCase):
             ).encode_compact()
 
             rev_svc.revoke_prefix_direct(
-                "/task-risk-downgrade", requested_by="user:alice", reason="compromised"
+                "/task-risk-downgrade", requested_by="user:alice@org-alpha.io", reason="compromised"
             )
             self.assertEqual(tool_node.sidecar.verifier.trie.version, 0)
 
@@ -155,7 +155,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok2 = mint_root_token(
                 ca,
                 "task-anchor-down",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_agent.spiffe_id,
                 w_agent.jkt,
@@ -230,7 +230,7 @@ class TestSecurityRegressions(unittest.TestCase):
                 tools=["get_weather", "execute_payment"], max_amount=500.0
             )
             tok = mint_root_token(
-                ca, "task-host", "user:alice", w_drv.jkt, w_c.spiffe_id, w_c.jkt, perms, hop_segment="C"
+                ca, "task-host", "user:alice@org-alpha.io", w_drv.jkt, w_c.spiffe_id, w_c.jkt, perms, hop_segment="C"
             ).encode_compact()
 
             dpop_for_tool1 = create_dpop_proof(w_c, "POST", tool1.mcp_url, tok)
@@ -326,7 +326,7 @@ class TestSecurityRegressions(unittest.TestCase):
         w_b1 = ca_alpha.issue_workload("/ns/work/sa/b1")
         w_b2 = ca_alpha.issue_workload("/ns/work/sa/b2")
         w_untrusted_beta = ca_beta.issue_workload("/ns/sandbox/sa/untrusted-leaf")
-        w_rev = ca_alpha.issue_workload("/ns/sys/sa/rev")
+        w_rev = ca_alpha.issue_workload("/ns/sys/sa/revocation")
 
         rev_svc = RevocationService(w_rev, resolver)
         dir_svc = AgentDirectoryService(resolver)
@@ -353,7 +353,7 @@ class TestSecurityRegressions(unittest.TestCase):
             # 2. Child hop B2 cannot revoke its root `/task-j`, its parent `/task-j/A`, or sibling `/task-j/A/B1`!
             p = PermissionLattice.create(tools=["t1"])
             t_root = mint_root_token(
-                ca_alpha, "task-j", "user:alice", w_drv.jkt, w_coord_alpha.spiffe_id, w_coord_alpha.jkt, p, hop_segment="A"
+                ca_alpha, "task-j", "user:alice@org-alpha.io", w_drv.jkt, w_coord_alpha.spiffe_id, w_coord_alpha.jkt, p, hop_segment="A"
             )
             t_b2 = t_root.attenuate(
                 w_coord_alpha, w_b2.spiffe_id, w_b2.jkt, p, hop_segment="B2"
@@ -467,7 +467,7 @@ class TestSecurityRegressions(unittest.TestCase):
         try:
             perms = PermissionLattice.create(tools=["read_ledger"])
             t_root = mint_root_token(
-                ca, "task-dag-clean", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, perms, hop_segment="A"
+                ca, "task-dag-clean", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, perms, hop_segment="A"
             )
             t_b1 = t_root.attenuate(w_a, w_b1.spiffe_id, w_b1.jkt, perms, hop_segment="B1")
             t_b1_to_c = t_b1.attenuate(w_b1, w_c.spiffe_id, w_c.jkt, perms, hop_segment="C")
@@ -568,7 +568,7 @@ class TestSecurityRegressions(unittest.TestCase):
         resolver.register_domain_ca(ca)
 
         dir_svc = AgentDirectoryService(resolver)
-        rev_svc = RevocationService(ca.issue_workload("/ns/sys/sa/rev"), resolver)
+        rev_svc = RevocationService(ca.issue_workload("/ns/sys/sa/revocation"), resolver)
         dir_url = dir_svc.start()
         rev_url = rev_svc.start()
 
@@ -590,7 +590,7 @@ class TestSecurityRegressions(unittest.TestCase):
             t0 = mint_root_token(
                 ca,
                 "task-false-skip",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_a.spiffe_id,
                 w_a.jkt,
@@ -702,7 +702,7 @@ class TestSecurityRegressions(unittest.TestCase):
         )
         race_args = {"scopes": ["s"] * 500, **{f"p{k}": ["v"] * 100 for k in range(10)}}
         tok_race = mint_root_token(
-            ca, "task-quota-race", "user:alice", w_drv.jkt, w_c.spiffe_id, w_c.jkt, p_one, hop_segment="C"
+            ca, "task-quota-race", "user:alice@org-alpha.io", w_drv.jkt, w_c.spiffe_id, w_c.jkt, p_one, hop_segment="C"
         ).encode_compact()
         proofs = [create_dpop_proof(w_c, "POST", htu, tok_race) for _ in range(16)]
         barrier = threading.Barrier(16)
@@ -724,7 +724,7 @@ class TestSecurityRegressions(unittest.TestCase):
 
         # Subtest B: 5 offline re-attenuated sibling tokens under RootBlock `max_calls=1` -> strictly 1 ALLOW!
         t0_strict = mint_root_token(
-            ca, "task-quota-amp", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_one, hop_segment="A"
+            ca, "task-quota-amp", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_one, hop_segment="A"
         )
         amp_allowed = 0
         for i in range(5):
@@ -744,7 +744,7 @@ class TestSecurityRegressions(unittest.TestCase):
 
         # Subtest C: MultiParentToken sharing RootBlock `max_calls=1` -> strictly 1 ALLOW!
         t0_dag = mint_root_token(
-            ca, "task-quota-dag", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_one, hop_segment="A"
+            ca, "task-quota-dag", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_one, hop_segment="A"
         )
         ch1 = t0_dag.attenuate(w_a, w_b1.spiffe_id, w_b1.jkt, p_one, hop_segment="B1").attenuate(
             w_b1, w_c.spiffe_id, w_c.jkt, p_one, hop_segment="C"
@@ -767,7 +767,7 @@ class TestSecurityRegressions(unittest.TestCase):
         resolver = TrustBundleResolver()
         resolver.register_domain_ca(ca)
         w_c = ca.issue_workload("/ns/c/sa/c")
-        w_rev = ca.issue_workload("/ns/sys/sa/rev")
+        w_rev = ca.issue_workload("/ns/sys/sa/revocation")
 
         tok_str = "lct1.dummy"
         ath = sha256_b64url(tok_str.encode("ascii"))
@@ -817,7 +817,7 @@ class TestSecurityRegressions(unittest.TestCase):
 
         # 4. LeafVerifier returns clean 401 MALFORMED_TOKEN (never uncaught 500 CryptoError!) on NaN in token
         valid_tok = mint_root_token(
-            ca, "task-nan", "user:alice", w_c.jkt, w_c.spiffe_id, w_c.jkt, PermissionLattice.create(tools=["t1"]), hop_segment="C"
+            ca, "task-nan", "user:alice@org-alpha.io", w_c.jkt, w_c.spiffe_id, w_c.jkt, PermissionLattice.create(tools=["t1"]), hop_segment="C"
         )
         obj = json.loads(b64url_decode(valid_tok.encode_compact()[5:]).decode("utf-8"))
         obj["root"]["iat"] = float("nan")
@@ -853,7 +853,7 @@ class TestSecurityRegressions(unittest.TestCase):
         t0 = mint_root_token(
             ca_alpha,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             w_drv.jkt,
             w_a.spiffe_id,
             w_a.jkt,
@@ -868,7 +868,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_root.emit(
             AuditEventType.ROOT_MINT,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t0.lineage_path,
             0,
             0,
@@ -900,7 +900,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_rogue.emit(
             AuditEventType.FAILOVER_PRUNE_GRAFT,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             "/task-aud-01/A/Rogue-e1",
             1,
             1,
@@ -948,7 +948,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_r3.emit(
             AuditEventType.ROOT_MINT,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t0.lineage_path,
             0,
             0,
@@ -959,7 +959,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_a3.emit(
             AuditEventType.OUTBOUND_DELEGATE,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t_b1.lineage_path,
             1,
             0,
@@ -971,7 +971,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_b1_3.emit(
             AuditEventType.OUTBOUND_DELEGATE,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t_b1_c.lineage_path,
             2,
             0,
@@ -983,7 +983,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_b2_3.emit(
             AuditEventType.OUTBOUND_DELEGATE,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             "/task-aud-01/A/B2/Cycle1",
             2,
             0,
@@ -995,7 +995,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_b2_3.emit(
             AuditEventType.OUTBOUND_DELEGATE,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             "/task-aud-01/A/B2/Cycle2",
             2,
             0,
@@ -1007,7 +1007,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_c3.emit(
             AuditEventType.OUTBOUND_DELEGATE,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             "/task-aud-01/A/B1/C|/task-aud-01/A/B2/Cycle1",
             2,
             0,
@@ -1019,7 +1019,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_t3.emit(
             AuditEventType.TOOL_INVOCATION,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             "/task-aud-01/A/B1/C|/task-aud-01/A/B2/Cycle1",
             2,
             0,
@@ -1046,7 +1046,7 @@ class TestSecurityRegressions(unittest.TestCase):
             mint_root_token(
                 ca_beta,
                 "task-aud-01",
-                "user:mallory",
+                "user:mallory@org-beta.io",
                 w_drv.jkt,
                 w_a.spiffe_id,
                 w_a.jkt,
@@ -1070,7 +1070,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_r4.emit(
             AuditEventType.ROOT_MINT,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t0.lineage_path,
             0,
             0,
@@ -1081,7 +1081,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_a4.emit(
             AuditEventType.SKIP_LEVEL_ACCEPT,
             "task-aud-01",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t_foreign.lineage_path,
             2,
             0,
@@ -1106,7 +1106,7 @@ class TestSecurityRegressions(unittest.TestCase):
             mint_root_token(
                 ca_alpha,
                 "task-hist",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_a_hist.spiffe_id,
                 w_a_hist.jkt,
@@ -1133,7 +1133,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_rh.emit(
             AuditEventType.ROOT_MINT,
             "task-hist",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t_hist.root.lineage_path,
             0,
             0,
@@ -1145,7 +1145,7 @@ class TestSecurityRegressions(unittest.TestCase):
         em_ah.emit(
             AuditEventType.SKIP_LEVEL_ACCEPT,
             "task-hist",
-            "user:alice",
+            "user:alice@org-alpha.io",
             t_hist.lineage_path,
             2,
             0,
@@ -1190,7 +1190,7 @@ class TestSecurityRegressions(unittest.TestCase):
         now = time.time()
         p_root = PermissionLattice.create(tools=["book_flight", "book_hotel"], max_amount=1000.0)
         t0 = mint_root_token(
-            ca_alpha, "task-exp-dag", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_root, hop_segment="A", now=now
+            ca_alpha, "task-exp-dag", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_root, hop_segment="A", now=now
         )
         ch_b1_short = t0.attenuate(
             w_a,
@@ -1276,17 +1276,17 @@ class TestSecurityRegressions(unittest.TestCase):
             )
 
         t_root_1 = mint_root_token(
-            ca_alpha, "task-two-roots", "user:alice", w_drv.jkt, w_c.spiffe_id, w_c.jkt, p_root, hop_segment="R1"
+            ca_alpha, "task-two-roots", "user:alice@org-alpha.io", w_drv.jkt, w_c.spiffe_id, w_c.jkt, p_root, hop_segment="R1"
         )
         t_root_2 = mint_root_token(
-            ca_alpha, "task-two-roots", "user:alice", w_drv.jkt, w_c.spiffe_id, w_c.jkt, p_root, hop_segment="R2"
+            ca_alpha, "task-two-roots", "user:alice@org-alpha.io", w_drv.jkt, w_c.spiffe_id, w_c.jkt, p_root, hop_segment="R2"
         )
         with self.assertRaises(TokenError):
             MultiParentToken.assemble_and_sign(w_c, [t_root_1, t_root_2])
 
         # --- MEDIUM-02: Single 403 does NOT prematurely trip `policy_breaker_threshold=3` ---
         dir_svc = AgentDirectoryService(resolver)
-        rev_svc = RevocationService(ca_alpha.issue_workload("/ns/sys/sa/rev"), resolver)
+        rev_svc = RevocationService(ca_alpha.issue_workload("/ns/sys/sa/revocation"), resolver)
         dir_url = dir_svc.start()
         rev_url = rev_svc.start()
 
@@ -1311,21 +1311,21 @@ class TestSecurityRegressions(unittest.TestCase):
 
             # 1st 403: prunes task branch and fails over to B2, WITHOUT globally quarantining B1!
             t_403_1 = mint_root_token(
-                ca_alpha, "task-403-1", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_work, hop_segment="A"
+                ca_alpha, "task-403-1", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_work, hop_segment="A"
             )
             coord.invoke_with_prune_and_graft(t_403_1, "work", p_work, {})
             self.assertIsNone(rev_svc.trie.check_workloads([w_b1.spiffe_id]))
 
             # 2nd 403: still below threshold=3 -> NOT globally quarantined yet
             t_403_2 = mint_root_token(
-                ca_alpha, "task-403-2", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_work, hop_segment="A"
+                ca_alpha, "task-403-2", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_work, hop_segment="A"
             )
             coord.invoke_with_prune_and_graft(t_403_2, "work", p_work, {})
             self.assertIsNone(rev_svc.trie.check_workloads([w_b1.spiffe_id]))
 
             # 3rd genuine 403: reaches `policy_breaker_threshold=3` -> trips breaker & quarantines B1!
             t_403_3 = mint_root_token(
-                ca_alpha, "task-403-3", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_work, hop_segment="A"
+                ca_alpha, "task-403-3", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_work, hop_segment="A"
             )
             coord.invoke_with_prune_and_graft(t_403_3, "work", p_work, {})
             self.assertIsNotNone(rev_svc.trie.check_workloads([w_b1.spiffe_id]))
@@ -1351,7 +1351,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok_weather_only = mint_root_token(
                 ca_alpha,
                 "task-slash",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_c.spiffe_id,
                 w_c.jkt,
@@ -1408,7 +1408,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok = mint_root_token(
                 ca,
                 "task-r2-01",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_c.spiffe_id,
                 w_c.jkt,
@@ -1470,7 +1470,7 @@ class TestSecurityRegressions(unittest.TestCase):
         w_hop1_work = ca_alpha.issue_workload("/ns/work/sa/hop1-worker")
         w_hop1_sandbox = ca_alpha.issue_workload("/ns/sandbox/sa/hop1-leaf")
         w_pay_tool = ca_alpha.issue_workload("/ns/tool/sa/payment-mcp")
-        w_rev = ca_alpha.issue_workload("/ns/sys/sa/rev")
+        w_rev = ca_alpha.issue_workload("/ns/sys/sa/revocation")
 
         rev_svc = RevocationService(w_rev, resolver)
         dir_svc = AgentDirectoryService(resolver)
@@ -1489,7 +1489,7 @@ class TestSecurityRegressions(unittest.TestCase):
             t0 = mint_root_token(
                 ca_alpha,
                 "task-r2-02",
-                "user:bob",
+                "user:bob@org-alpha.io",
                 w_drv.jkt,
                 w_root_coord.spiffe_id,
                 w_root_coord.jkt,
@@ -1544,7 +1544,7 @@ class TestSecurityRegressions(unittest.TestCase):
         resolver.register_domain_ca(ca_alpha)
         resolver.register_domain_ca(ca_beta)
 
-        w_rev = ca_alpha.issue_workload("/ns/sys/sa/rev")
+        w_rev = ca_alpha.issue_workload("/ns/sys/sa/revocation")
         w_drv_a = ca_alpha.issue_workload("/ns/e/sa/drv")
         w_coord_a = ca_alpha.issue_workload("/ns/c/sa/coord-a")
         w_tool_a = ca_alpha.issue_workload("/ns/t/sa/tool-a")
@@ -1572,7 +1572,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok_alpha_1 = mint_root_token(
                 ca_alpha,
                 "task-alpha-live-01",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv_a.jkt,
                 w_coord_a.spiffe_id,
                 w_coord_a.jkt,
@@ -1605,7 +1605,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok_alpha_2 = mint_root_token(
                 ca_alpha,
                 "task-shared-02",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv_a.jkt,
                 w_coord_a.spiffe_id,
                 w_coord_a.jkt,
@@ -1615,7 +1615,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok_beta_collide = mint_root_token(
                 ca_beta,
                 "task-shared-02",
-                "user:bob",
+                "user:bob@org-beta.io",
                 w_beta.jkt,
                 w_beta.spiffe_id,
                 w_beta.jkt,
@@ -1660,7 +1660,7 @@ class TestSecurityRegressions(unittest.TestCase):
         # `RevocationEvent` signatures inside `FailoverReceipt` are rejected!
         p0 = PermissionLattice.create(tools=["pay"])
         t0 = mint_root_token(
-            ca, "task-r2-04", "user:alice", w_drv.jkt, w_parent.spiffe_id, w_parent.jkt, p0, hop_segment="A"
+            ca, "task-r2-04", "user:alice@org-alpha.io", w_drv.jkt, w_parent.spiffe_id, w_parent.jkt, p0, hop_segment="A"
         )
         t_b1 = t0.attenuate(w_parent, w_b1.spiffe_id, w_b1.jkt, p0, hop_segment="B1")
 
@@ -1710,7 +1710,7 @@ class TestSecurityRegressions(unittest.TestCase):
             em_r.emit(
                 AuditEventType.ROOT_MINT,
                 "task-r2-04",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 t0.lineage_path,
                 0,
                 0,
@@ -1722,7 +1722,7 @@ class TestSecurityRegressions(unittest.TestCase):
             em_p.emit(
                 AuditEventType.REVOCATION_ISSUED,
                 "task-r2-04",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 t_b1.lineage_path,
                 1,
                 0,
@@ -1735,7 +1735,7 @@ class TestSecurityRegressions(unittest.TestCase):
             em_p.emit(
                 AuditEventType.FAILOVER_PRUNE_GRAFT,
                 "task-r2-04",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 "/task-r2-04/A/B2-e1",
                 1,
                 1,
@@ -1783,7 +1783,7 @@ class TestSecurityRegressions(unittest.TestCase):
             t0 = mint_root_token(
                 ca,
                 "task-r2-05",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_a.spiffe_id,
                 w_a.jkt,
@@ -1888,7 +1888,7 @@ class TestSecurityRegressions(unittest.TestCase):
             tok_weather = mint_root_token(
                 ca,
                 "task-r3-01",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_c.spiffe_id,
                 w_c.jkt,
@@ -1967,13 +1967,13 @@ class TestSecurityRegressions(unittest.TestCase):
         resolver.register_domain_ca(ca_alpha)
         resolver.register_domain_ca(ca_beta)
 
-        w_rev_alpha = ca_alpha.issue_workload("/ns/sys/sa/rev")
+        w_rev_alpha = ca_alpha.issue_workload("/ns/sys/sa/revocation")
         w_drv_a = ca_alpha.issue_workload("/ns/e/sa/drv")
         w_parent_a = ca_alpha.issue_workload("/ns/c/sa/parent-a")
         w_b1_a = ca_alpha.issue_workload("/ns/w/sa/b1")
         w_b2_a = ca_alpha.issue_workload("/ns/w/sa/b2")
         w_beta_helper = ca_beta.issue_workload("/ns/c/sa/helper-b")
-        w_beta_rev = ca_beta.issue_workload("/ns/sys/sa/rev")
+        w_beta_rev = ca_beta.issue_workload("/ns/sys/sa/revocation")
 
         rev_svc = RevocationService(w_rev_alpha, resolver)
         rev_url = rev_svc.start()
@@ -1983,7 +1983,7 @@ class TestSecurityRegressions(unittest.TestCase):
             t0_alpha = mint_root_token(
                 ca_alpha,
                 "task-r3-split",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv_a.jkt,
                 w_parent_a.spiffe_id,
                 w_parent_a.jkt,
@@ -1998,7 +1998,7 @@ class TestSecurityRegressions(unittest.TestCase):
             t_b1_beta = mint_root_token(
                 ca_beta,
                 "task-r3-split",
-                "user:bob",
+                "user:bob@org-beta.io",
                 w_beta_helper.jkt,
                 w_beta_helper.spiffe_id,
                 w_beta_helper.jkt,
@@ -2042,7 +2042,7 @@ class TestSecurityRegressions(unittest.TestCase):
             em_ca.emit(
                 AuditEventType.ROOT_MINT,
                 "task-r3-split",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 t0_alpha.lineage_path,
                 0,
                 0,
@@ -2054,7 +2054,7 @@ class TestSecurityRegressions(unittest.TestCase):
             em_pa.emit(
                 AuditEventType.REVOCATION_ISSUED,
                 "task-r3-split",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 "/task-r3-split/A/B1",
                 1,
                 0,
@@ -2067,7 +2067,7 @@ class TestSecurityRegressions(unittest.TestCase):
             em_pa.emit(
                 AuditEventType.FAILOVER_PRUNE_GRAFT,
                 "task-r3-split",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 "/task-r3-split/A/B2-e1",
                 1,
                 1,
@@ -2129,7 +2129,7 @@ class TestSecurityRegressions(unittest.TestCase):
         resolver = TrustBundleResolver()
         resolver.register_domain_ca(ca)
 
-        w_rev = ca.issue_workload("/ns/sys/sa/rev")
+        w_rev = ca.issue_workload("/ns/sys/sa/revocation")
         w_drv = ca.issue_workload("/ns/entry/sa/drv")
         w_coord_exp = ca.issue_workload("/ns/coord/sa/coord-exp")
         w_coord_rev = ca.issue_workload("/ns/coord/sa/coord-rev")
@@ -2153,7 +2153,7 @@ class TestSecurityRegressions(unittest.TestCase):
             bare_t0 = mint_root_token(
                 ca,
                 "task-r3-bare",
-                "user:alice",
+                "user:alice@org-alpha.io",
                 w_drv.jkt,
                 w_coord_exp.spiffe_id,
                 w_coord_exp.jkt,
@@ -2171,7 +2171,7 @@ class TestSecurityRegressions(unittest.TestCase):
                 mint_root_token(
                     ca,
                     "task-r3-expired",
-                    "user:alice",
+                    "user:alice@org-alpha.io",
                     w_drv.jkt,
                     w_coord_exp.spiffe_id,
                     w_coord_exp.jkt,
@@ -2200,7 +2200,7 @@ class TestSecurityRegressions(unittest.TestCase):
                 mint_root_token(
                     ca,
                     "task-r3-ca-revoked",
-                    "user:alice",
+                    "user:alice@org-alpha.io",
                     w_drv.jkt,
                     w_coord_rev.spiffe_id,
                     w_coord_rev.jkt,
@@ -2227,7 +2227,7 @@ class TestSecurityRegressions(unittest.TestCase):
                 mint_root_token(
                     ca,
                     "task-r3-quar-retaliate",
-                    "user:alice",
+                    "user:alice@org-alpha.io",
                     w_drv.jkt,
                     w_coord_quar.spiffe_id,
                     w_coord_quar.jkt,
@@ -2293,7 +2293,7 @@ class TestSecurityRegressions(unittest.TestCase):
                 mint_root_token(
                     ca,
                     "task-r4-reg",
-                    "user:alice",
+                    "user:alice@org-alpha.io",
                     w_drv.jkt,
                     w_c.spiffe_id,
                     w_c.jkt,

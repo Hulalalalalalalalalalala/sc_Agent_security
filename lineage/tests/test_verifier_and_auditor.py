@@ -39,7 +39,7 @@ class TestVerifierAndAuditor(unittest.TestCase):
         w_b = ca.issue_workload("/ns/c/sa/b")
         w_c = ca.issue_workload("/ns/c/sa/c")
         w_tool = ca.issue_workload("/ns/t/sa/pay-tool")
-        w_rev = ca.issue_workload("/ns/sys/sa/rev")
+        w_rev = ca.issue_workload("/ns/sys/sa/revocation")
 
         # 1. Construct a compromised intermediate escalation:
         # Root grants max_amount=100 to A -> A grants max_amount=100 to B ->
@@ -48,7 +48,7 @@ class TestVerifierAndAuditor(unittest.TestCase):
         p_escalated = PermissionLattice.create(tools=["execute_payment"], max_amount=5000.0, max_calls=2)
 
         t0 = mint_root_token(
-            ca, "task-esc", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_small, hop_segment="A"
+            ca, "task-esc", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p_small, hop_segment="A"
         )
         t1 = t0.attenuate(w_a, w_b.spiffe_id, w_b.jkt, p_small, hop_segment="B")
 
@@ -159,7 +159,7 @@ class TestVerifierAndAuditor(unittest.TestCase):
             t_fresh = mint_root_token(
                 ca,
                 "task-anchor",
-                "user:bob",
+                "user:bob@org-alpha.io",
                 w_drv.jkt,
                 w_c.spiffe_id,
                 w_c.jkt,
@@ -185,7 +185,7 @@ class TestVerifierAndAuditor(unittest.TestCase):
             t_unrevoked = mint_root_token(
                 ca,
                 "task-offline",
-                "user:carol",
+                "user:carol@org-alpha.io",
                 w_drv.jkt,
                 w_c.spiffe_id,
                 w_c.jkt,
@@ -243,7 +243,7 @@ class TestVerifierAndAuditor(unittest.TestCase):
         # Simulate 8 concurrent tasks from alternating users interleaved in the log
         for i in range(8):
             tid = f"conc-task-{i:02d}"
-            user = f"user:{'alice' if i % 2 == 0 else 'bob'}"
+            user = f"user:{'alice' if i % 2 == 0 else 'bob'}@org-alpha.io"
             p0 = PermissionLattice.create(tools=["get_weather"], max_calls=5)
             p1 = PermissionLattice.create(
                 tools=["get_weather"],

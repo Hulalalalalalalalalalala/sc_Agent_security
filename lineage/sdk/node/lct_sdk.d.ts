@@ -56,7 +56,8 @@ export declare class LCTSidecarClient {
     delegateSpiffeId?: string | null;
     trustDomain?: string | null;
     tools: string[];
-    ownerOidcToken: string;
+    ownerOidcToken?: string | null;
+    ownerGrantHandle?: string | null;
     numericBounds?: Record<string, number> | null;
     allowedTargets?: string[] | null;
     paramWhitelist?: Record<string, string[]> | null;
@@ -115,3 +116,12 @@ export declare class LCTSidecarClient {
     usePruneAndGraft?: boolean;
   }): Promise<{ status: number; body: Record<string, unknown> }>;
 }
+
+export declare function createLoopbackAgentServer(opts: {
+  port?: number;
+  secret: string;
+  handler: (
+    lctCtx: LCTContext,
+    body: Record<string, unknown>
+  ) => Promise<{ status: number; response: Record<string, unknown> }>;
+}): Promise<{ server: import("node:http").Server; url: string }>;

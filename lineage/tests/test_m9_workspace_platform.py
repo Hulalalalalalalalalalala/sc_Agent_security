@@ -757,11 +757,15 @@ class TestM9WorkspacePlatform(unittest.TestCase):
         u_srv = srv.start()
         try:
             self.assertEqual(httpx.get(f"{u_srv}/v1/audit/local?task_id=tid-0").status_code, 401)
-            bad_hdrs = build_audit_query_headers(stranger_id, task_id="tid-0")
+            bad_hdrs = build_audit_query_headers(
+                stranger_id, task_id="tid-0", target_aud=peer_id.spiffe_id
+            )
             self.assertEqual(
                 httpx.get(f"{u_srv}/v1/audit/local?task_id=tid-0", headers=bad_hdrs).status_code, 403
             )
-            good_hdrs = build_audit_query_headers(auditor_id, task_id="tid-0")
+            good_hdrs = build_audit_query_headers(
+                auditor_id, task_id="tid-0", target_aud=peer_id.spiffe_id
+            )
             r1 = httpx.get(f"{u_srv}/v1/audit/local?task_id=tid-0", headers=good_hdrs)
             self.assertEqual(r1.status_code, 200)
             # Exact same signed query JWS replayed MUST return `403`!
@@ -1370,21 +1374,46 @@ class TestM9WorkspacePlatform(unittest.TestCase):
             )
             self.assertEqual(r_bad_tool.status_code, 403)
 
-            r_good_consent = httpx.post(
-                f"{out_b}/v1/proxy/call",
-                json={
-                    "action": "request_local_ca_consent",
-                    "task_id": "t-c",
-                    "requester_sub": "user:alice@org-alpha.io",
-                    "delegate_spiffe_id": alice_w.spiffe_id,
-                    "delegate_jkt": alice_w.jkt,
-                    "tools": ["calendar_free_busy"],
-                    "user_oidc_token": bob_oidc,
-                },
-                headers={"X-LCT-Loopback-Auth": lsec_b},
+            alice_req_tok = mint_root_token(
+                ca_m2,
+                task_id="t-c",
+                sub="user:alice@org-alpha.io",
+                sender_jkt=alice_w.jkt,
+                first_hop_spiffe_id=bob_w.spiffe_id,
+                first_hop_jkt=bob_w.jkt,
+                permissions=PermissionLattice.create(tools=["calendar_free_busy"], max_calls=2),
             )
-            self.assertEqual(r_good_consent.status_code, 200)
-            self.assertTrue(r_good_consent.json()["consent_grant"])
+            req_ctx_b = sc_b.active_requests.register(
+                compact_token=alice_req_tok.encode_compact(),
+                parsed_token=alice_req_tok,
+                verification=sc_b.verifier.verify_request(
+                    compact_token=alice_req_tok.encode_compact(),
+                    dpop_proof=None,
+                    htm="POST",
+                    htu=f"{in_b}/a2a/task",
+                    require_dpop=False,
+                    check_invocation_lattice=False,
+                ),
+            )
+            try:
+                r_good_consent = httpx.post(
+                    f"{out_b}/v1/proxy/call",
+                    json={
+                        "action": "request_local_ca_consent",
+                        "request_id": req_ctx_b.request_id,
+                        "task_id": "t-c",
+                        "requester_sub": "user:alice@org-alpha.io",
+                        "delegate_spiffe_id": alice_w.spiffe_id,
+                        "delegate_jkt": alice_w.jkt,
+                        "tools": ["calendar_free_busy"],
+                        "user_oidc_token": bob_oidc,
+                    },
+                    headers={"X-LCT-Loopback-Auth": lsec_b},
+                )
+                self.assertEqual(r_good_consent.status_code, 200, r_good_consent.text)
+                self.assertTrue(r_good_consent.json()["consent_grant"])
+            finally:
+                sc_b.active_requests.release(req_ctx_b.request_id)
 
             # Dual-mode OAuth Bearer cross-principal call blocked 403 CROSS_PRINCIPAL_DENIED at Sidecar ingress!
             r_al_login = httpx.post(

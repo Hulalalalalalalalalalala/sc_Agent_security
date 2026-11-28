@@ -9,18 +9,25 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import json
+import os
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+import uuid
 
 import httpx
 
 from lineage.common.crypto import (
     CryptoError,
+    KeyPair,
     jws_parse_unverified,
+    jws_sign_compact,
     jws_verify_compact,
     require_finite_timestamp,
+    sha256_hex,
 )
+from lineage.identity.spiffe import SpiffeId, WorkloadIdentity
 from lineage.oauth_sts.keycloak_realm import DEFAULT_REALM_NAME, spiffe_id_to_oauth_client_id
 from lineage.oauth_sts.service import (
     CLIENT_ASSERTION_JWT_SPIFFE,
@@ -28,6 +35,42 @@ from lineage.oauth_sts.service import (
     TOKEN_TYPE_ACCESS,
     OAuthSTSError,
 )
+
+
+def create_spiffe_client_assertion(
+    caller_identity: Optional[WorkloadIdentity] = None,
+    *,
+    keypair: Optional[KeyPair] = None,
+    workload_svid: Optional[str] = None,
+    spiffe_id: Optional[str] = None,
+    audience: str,
+    ttl_seconds: float = 45.0,
+) -> str:
+    """Create a short-lived private-key-signed SPIFFE PoP client assertion (`lct-client-assertion+jwt`)."""
+    if caller_identity is not None:
+        kp, svid, _, _ = caller_identity.snapshot()
+        sub_uri = caller_identity.spiffe_id
+    elif keypair is not None and workload_svid and spiffe_id:
+        kp = keypair
+        svid = str(workload_svid)
+        sub_uri = SpiffeId.parse(spiffe_id).uri
+    else:
+        raise OAuthSTSError("SPIFFE PoP client assertion requires caller_identity or (keypair, workload_svid, spiffe_id)")
+    now_ts = round(time.time(), 3)
+    eff_ttl = max(5.0, min(60.0, float(ttl_seconds)))
+    return jws_sign_compact(
+        payload={
+            "jti": f"cassert-{uuid.uuid4().hex}",
+            "iss": sub_uri,
+            "sub": sub_uri,
+            "aud": str(audience).rstrip("/"),
+            "iat": now_ts,
+            "exp": round(now_ts + eff_ttl, 3),
+        },
+        keypair=kp,
+        typ="lct-client-assertion+jwt",
+        extra_headers={"svid": svid},
+    )
 
 
 @dataclass(frozen=True)
@@ -77,6 +120,7 @@ class OIDCTokenVerifier:
         allowed_issuers_provider: Optional[Callable[[], Sequence[str]]] = None,
         default_user_domain: str = "org-alpha.io",
         issuer_user_domain_map: Optional[Mapping[str, str]] = None,
+        issuer_to_domain: Optional[Mapping[str, str]] = None,
         issuer_aliases: Optional[Mapping[str, Iterable[str]]] = None,
         issuer_aliases_provider: Optional[Callable[[], Mapping[str, Sequence[str]]]] = None,
         allowed_user_domains: Optional[Iterable[str]] = None,
@@ -97,11 +141,13 @@ class OIDCTokenVerifier:
         )
         self._allowed_issuers_provider = allowed_issuers_provider
         self.default_user_domain = default_user_domain.strip().lower()
-        self.issuer_user_domain_map: Dict[str, str] = {
-            str(k).rstrip("/"): str(v).strip().lower()
-            for k, v in (issuer_user_domain_map or {}).items()
-            if str(k).strip() and str(v).strip()
-        }
+        merged_domain_map: Dict[str, str] = {}
+        for src_map in (issuer_user_domain_map, issuer_to_domain):
+            if src_map:
+                for k, v in src_map.items():
+                    if str(k).strip() and str(v).strip():
+                        merged_domain_map[str(k).rstrip("/")] = str(v).strip().lower()
+        self.issuer_user_domain_map: Dict[str, str] = merged_domain_map
         self._issuer_aliases: Dict[str, Tuple[str, ...]] = {
             str(k).rstrip("/"): tuple(str(a).rstrip("/") for a in vals if str(a).strip())
             for k, vals in (issuer_aliases or {}).items()
@@ -193,12 +239,38 @@ class OIDCTokenVerifier:
                         return b[kid]
         return None
 
+    def _resolve_domain_for_issuer(self, iss_url: str) -> Optional[str]:
+        clean = str(iss_url or "").rstrip("/")
+        if not clean:
+            return None
+        direct = self.issuer_user_domain_map.get(clean) or _infer_domain_from_issuer_host(clean)
+        if direct:
+            return direct
+        for canon_iss, alias_vals in self._issuer_aliases.items():
+            if clean == canon_iss or clean in alias_vals:
+                dom = self.issuer_user_domain_map.get(canon_iss) or _infer_domain_from_issuer_host(canon_iss)
+                if dom:
+                    return dom
+        if self._issuer_aliases_provider is not None:
+            try:
+                for canon_raw, alias_raw in (self._issuer_aliases_provider() or {}).items():
+                    canon_s = str(canon_raw).rstrip("/")
+                    alias_set = {str(a).rstrip("/") for a in (alias_raw or ()) if str(a).strip()}
+                    if clean == canon_s or clean in alias_set:
+                        dom = self.issuer_user_domain_map.get(canon_s) or _infer_domain_from_issuer_host(canon_s)
+                        if dom:
+                            return dom
+            except Exception:
+                pass
+        return None
+
     def verify_jwt(
         self,
         raw_jwt: str,
         *,
         expected_audience: Optional[str | Iterable[str]] = None,
         required_scopes: Iterable[str] = (),
+        allow_federated_actor: bool = False,
         now: Optional[float] = None,
     ) -> VerifiedOIDCToken:
         if not isinstance(raw_jwt, str) or not raw_jwt.strip():
@@ -225,8 +297,10 @@ class OIDCTokenVerifier:
                 for x in (self._allowed_issuers_provider() or ())
                 if str(x).strip()
             }
-            if dyn_allowed and unv_iss not in dyn_allowed:
-                raise OAuthSTSError(f"oidc_issuer_not_allowed: {unv_iss!r} not in {sorted(dyn_allowed)}")
+            if not dyn_allowed or unv_iss not in dyn_allowed:
+                raise OAuthSTSError(
+                    f"oidc_issuer_not_allowed: {unv_iss!r} not in {sorted(dyn_allowed)}"
+                )
 
         kid = str(hdr.get("kid") or "")
         cand_urls = self._candidate_jwks_urls()
@@ -300,7 +374,7 @@ class OIDCTokenVerifier:
             explicit_lct_sub = explicit_lct_sub[0]
         clean_lct_sub = str(explicit_lct_sub or "").strip()
 
-        mapped_iss_domain = self.issuer_user_domain_map.get(iss) or _infer_domain_from_issuer_host(iss)
+        mapped_iss_domain = self._resolve_domain_for_issuer(iss)
         is_multi_entity = (
             not self.single_entity_issuers
             and (
@@ -327,19 +401,39 @@ class OIDCTokenVerifier:
                 canonical_sub = f"user:{uname}@{self.default_user_domain}"
 
         sub_domain = canonical_sub.rsplit("@", 1)[1].strip().lower() if "@" in canonical_sub else ""
-        if mapped_iss_domain is not None and not isinstance(claims.get("act"), Mapping):
-            # Direct non-exchanged user token from `iss` must belong to `mapped_iss_domain`
-            if sub_domain != mapped_iss_domain:
+        act_raw = claims.get("act")
+        act_dict = dict(act_raw) if isinstance(act_raw, Mapping) else None
+        if mapped_iss_domain is not None and sub_domain != mapped_iss_domain:
+            if not (allow_federated_actor and not self.single_entity_issuers and act_dict is not None):
                 raise OAuthSTSError(
                     f"oidc_principal_issuer_domain_mismatch:{canonical_sub}:not_in:{mapped_iss_domain}"
+                )
+            # Even in explicit `oauth_federated` mode, require valid SPIFFE `act.sub` AND a trusted
+            # `federated_upstream_iss` whose home domain matches `sub_domain`!
+            act_sub_str = str(act_dict.get("sub") or "").strip()
+            if not act_sub_str.startswith("spiffe://"):
+                raise OAuthSTSError(
+                    f"oidc_federated_actor_not_spiffe:{act_sub_str!r}"
+                )
+            fed_up_iss = str(claims.get("federated_upstream_iss") or "").rstrip("/")
+            if not fed_up_iss:
+                raise OAuthSTSError(
+                    f"oidc_missing_federated_upstream_iss:{canonical_sub}:from:{iss}"
+                )
+            if self.allowed_issuers is not None and fed_up_iss not in self.allowed_issuers:
+                raise OAuthSTSError(f"oidc_untrusted_federated_upstream_iss:{fed_up_iss!r}")
+            if dyn_allowed is not None and fed_up_iss not in dyn_allowed:
+                raise OAuthSTSError(f"oidc_untrusted_federated_upstream_iss:{fed_up_iss!r}")
+            up_dom = self._resolve_domain_for_issuer(fed_up_iss)
+            if up_dom is not None and up_dom != sub_domain:
+                raise OAuthSTSError(
+                    f"oidc_federated_upstream_domain_mismatch:{canonical_sub}:upstream:{up_dom}"
                 )
         if self.allowed_user_domains is not None and sub_domain not in self.allowed_user_domains:
             raise OAuthSTSError(
                 f"oidc_user_domain_not_allowed:{canonical_sub}:allowed={sorted(self.allowed_user_domains)}"
             )
 
-        act_raw = claims.get("act")
-        act_dict = dict(act_raw) if isinstance(act_raw, Mapping) else None
         return VerifiedOIDCToken(
             raw_claims=dict(claims),
             issuer=iss,
@@ -374,11 +468,60 @@ class OAuthTokenExchangeClient:
         self,
         realm: str = DEFAULT_REALM_NAME,
         client_secrets: Optional[Mapping[str, str]] = None,
-        timeout: float = 6.0,
+        timeout: float = 25.0,
+        credentials_file: Optional[str] = None,
     ) -> None:
         self.realm = realm.strip() or DEFAULT_REALM_NAME
+        self._lock = threading.RLock()
         self._client_secrets: Dict[str, str] = dict(client_secrets or {})
+        self._user_passwords: Dict[str, str] = {}
+        env_cf = os.environ.get("OAUTH_CREDENTIALS_FILE", "").strip()
+        self._credentials_file: Optional[str] = (
+            str(credentials_file).strip()
+            if credentials_file
+            else (env_cf if env_cf else None)
+        )
+        self._credentials_mtime_ns: int = -1
+        self._credentials_sha256: str = ""
         self.timeout = float(timeout)
+        self._maybe_reload_credentials_file()
+
+    def _maybe_reload_credentials_file(self, force: bool = False) -> bool:
+        """Hot-reload `OAUTH_CREDENTIALS_FILE` on mtime/content change; returns True if updated."""
+        if not self._credentials_file or not os.path.isfile(self._credentials_file):
+            return False
+        try:
+            st = os.stat(self._credentials_file)
+            if not force and st.st_mtime_ns == self._credentials_mtime_ns:
+                return False
+            with open(self._credentials_file, "rb") as fh:
+                raw_bytes = fh.read()
+            digest = sha256_hex(raw_bytes)
+            if not force and digest == self._credentials_sha256:
+                with self._lock:
+                    self._credentials_mtime_ns = st.st_mtime_ns
+                return False
+            doc = json.loads(raw_bytes.decode("utf-8"))
+            with self._lock:
+                if isinstance(doc.get("clients"), Mapping):
+                    self._client_secrets = {
+                        str(k): str(v) for k, v in doc["clients"].items()
+                    }
+                if isinstance(doc.get("users"), Mapping):
+                    self._user_passwords = {
+                        str(k): str(v) for k, v in doc["users"].items()
+                    }
+                prev_sha = self._credentials_sha256
+                self._credentials_mtime_ns = st.st_mtime_ns
+                self._credentials_sha256 = digest
+                return digest != prev_sha
+        except Exception:
+            return False
+
+    def get_client_secret(self, client_id: str) -> str:
+        self._maybe_reload_credentials_file()
+        with self._lock:
+            return self._client_secrets.get(client_id, "")
 
     def _split_origin_and_host(self, sts_origin: str) -> Tuple[str, Dict[str, str], str]:
         """Support `http://in-cluster:8095#host=10.29.77.23:30105` for zero-hairpin in-cluster calls."""
@@ -418,7 +561,7 @@ class OAuthTokenExchangeClient:
         scope: str = "openid travel:book travel:pay",
     ) -> Dict[str, Any]:
         origins = [sts_origins] if isinstance(sts_origins, str) else list(sts_origins)
-        eff_secret = client_secret or self._client_secrets.get(client_id, "")
+        eff_secret = client_secret or self.get_client_secret(client_id)
         last_err: Optional[Exception] = None
         for orig in origins:
             _, extra_hdrs, canonical_base = self._split_origin_and_host(orig)
@@ -426,21 +569,59 @@ class OAuthTokenExchangeClient:
             reported_url = f"{canonical_base}/realms/{self.realm}/protocol/openid-connect/token"
             t0 = time.perf_counter()
             try:
-                resp = httpx.post(
-                    tok_url,
-                    data={
-                        "grant_type": "password",
-                        "client_id": client_id,
-                        "client_secret": eff_secret,
-                        "username": username,
-                        "password": password,
-                        "scope": scope,
-                    },
-                    headers=extra_hdrs,
-                    timeout=self.timeout,
-                    follow_redirects=False,
-                    trust_env=False,
-                )
+                try:
+                    resp = httpx.post(
+                        tok_url,
+                        data={
+                            "grant_type": "password",
+                            "client_id": client_id,
+                            "client_secret": eff_secret,
+                            "username": username,
+                            "password": password,
+                            "scope": scope,
+                        },
+                        headers=extra_hdrs,
+                        timeout=self.timeout,
+                        follow_redirects=False,
+                        trust_env=False,
+                    )
+                except httpx.TimeoutException:
+                    t0 = time.perf_counter()
+                    resp = httpx.post(
+                        tok_url,
+                        data={
+                            "grant_type": "password",
+                            "client_id": client_id,
+                            "client_secret": eff_secret,
+                            "username": username,
+                            "password": password,
+                            "scope": scope,
+                        },
+                        headers=extra_hdrs,
+                        timeout=self.timeout,
+                        follow_redirects=False,
+                        trust_env=False,
+                    )
+                if resp.status_code == 401 and client_secret is None and self._maybe_reload_credentials_file(force=True):
+                    reloaded_sec = self.get_client_secret(client_id)
+                    if reloaded_sec and reloaded_sec != eff_secret:
+                        eff_secret = reloaded_sec
+                        t0 = time.perf_counter()
+                        resp = httpx.post(
+                            tok_url,
+                            data={
+                                "grant_type": "password",
+                                "client_id": client_id,
+                                "client_secret": eff_secret,
+                                "username": username,
+                                "password": password,
+                                "scope": scope,
+                            },
+                            headers=extra_hdrs,
+                            timeout=self.timeout,
+                            follow_redirects=False,
+                            trust_env=False,
+                        )
                 rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 if resp.status_code != 200:
                     raise OAuthSTSError(f"OIDC login HTTP {resp.status_code}: {resp.text}")
@@ -459,20 +640,29 @@ class OAuthTokenExchangeClient:
         subject_token: str,
         target_audience: str,
         *,
+        caller_identity: Optional[WorkloadIdentity] = None,
+        caller_keypair: Optional[KeyPair] = None,
         caller_spiffe_id: Optional[str] = None,
         caller_workload_svid: Optional[str] = None,
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
         requested_scope: Optional[str] = None,
+        prefer_spiffe_assertion: bool = False,
     ) -> TokenExchangeOutcome:
         origins = [sts_origins] if isinstance(sts_origins, str) else list(sts_origins)
         if not origins:
             raise OAuthSTSError("No OAuth STS locator endpoints available for token exchange")
 
-        eff_cid = client_id or (
-            spiffe_id_to_oauth_client_id(caller_spiffe_id) if caller_spiffe_id else "lct-gateway"
+        eff_spiffe = caller_spiffe_id or (
+            caller_identity.spiffe_id if caller_identity is not None else None
         )
-        eff_secret = client_secret or self._client_secrets.get(eff_cid, "")
+        eff_cid = client_id or (
+            spiffe_id_to_oauth_client_id(eff_spiffe) if eff_spiffe else "lct-gateway"
+        )
+        eff_secret = client_secret or self.get_client_secret(eff_cid)
+        can_sign_spiffe_pop = (caller_identity is not None) or (
+            caller_keypair is not None and bool(caller_workload_svid) and bool(eff_spiffe)
+        )
 
         # Resolve audience to both SPIFFE ID or Keycloak client_id depending on STS type
         aud_client_id = spiffe_id_to_oauth_client_id(target_audience)
@@ -482,6 +672,18 @@ class OAuthTokenExchangeClient:
             _, extra_hdrs, canonical_base = self._split_origin_and_host(orig)
             tok_url = self.token_endpoint(orig)
             reported_url = f"{canonical_base}/realms/{self.realm}/protocol/openid-connect/token"
+
+            def _build_spiffe_assertion() -> str:
+                if can_sign_spiffe_pop:
+                    return create_spiffe_client_assertion(
+                        caller_identity=caller_identity,
+                        keypair=caller_keypair,
+                        workload_svid=caller_workload_svid,
+                        spiffe_id=eff_spiffe,
+                        audience=reported_url,
+                    )
+                return str(caller_workload_svid or "")
+
             form_data: Dict[str, str] = {
                 "grant_type": GRANT_TOKEN_EXCHANGE,
                 "client_id": eff_cid,
@@ -492,11 +694,14 @@ class OAuthTokenExchangeClient:
             }
             if requested_scope:
                 form_data["scope"] = requested_scope
-            if eff_secret:
-                form_data["client_secret"] = eff_secret
-            elif caller_workload_svid:
+            if prefer_spiffe_assertion and (can_sign_spiffe_pop or caller_workload_svid):
                 form_data["client_assertion_type"] = CLIENT_ASSERTION_JWT_SPIFFE
-                form_data["client_assertion"] = caller_workload_svid
+                form_data["client_assertion"] = _build_spiffe_assertion()
+            elif eff_secret:
+                form_data["client_secret"] = eff_secret
+            elif can_sign_spiffe_pop or caller_workload_svid:
+                form_data["client_assertion_type"] = CLIENT_ASSERTION_JWT_SPIFFE
+                form_data["client_assertion"] = _build_spiffe_assertion()
 
             t0 = time.perf_counter()
             try:
@@ -509,12 +714,33 @@ class OAuthTokenExchangeClient:
                     trust_env=False,
                 )
                 rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                if resp.status_code == 401 and eff_secret and caller_workload_svid:
-                    # If confidential secret wasn't loaded on federated lightweight STS, retry with SPIFFE assertion
+                if resp.status_code == 401 and eff_secret and client_secret is None and self._maybe_reload_credentials_file(force=True):
+                    reloaded_sec = self.get_client_secret(eff_cid)
+                    if reloaded_sec and reloaded_sec != eff_secret:
+                        eff_secret = reloaded_sec
+                        retry_form = dict(form_data)
+                        retry_form["client_secret"] = eff_secret
+                        t_rel = time.perf_counter()
+                        resp_rel = httpx.post(
+                            tok_url,
+                            data=retry_form,
+                            headers=extra_hdrs,
+                            timeout=self.timeout,
+                            follow_redirects=False,
+                            trust_env=False,
+                        )
+                        if resp_rel.status_code == 200:
+                            resp = resp_rel
+                            rtt_ms = round((time.perf_counter() - t_rel) * 1000.0, 2)
+                if resp.status_code == 401 and eff_secret and (can_sign_spiffe_pop or caller_workload_svid):
+                    # If confidential secret wasn't loaded on federated lightweight STS, retry with SPIFFE PoP assertion
                     alt_form = dict(form_data)
                     alt_form.pop("client_secret", None)
+                    alt_form["client_id"] = (
+                        spiffe_id_to_oauth_client_id(eff_spiffe) if eff_spiffe else eff_cid
+                    )
                     alt_form["client_assertion_type"] = CLIENT_ASSERTION_JWT_SPIFFE
-                    alt_form["client_assertion"] = caller_workload_svid
+                    alt_form["client_assertion"] = _build_spiffe_assertion()
                     t1 = time.perf_counter()
                     resp_spiffe = httpx.post(
                         tok_url,
@@ -527,6 +753,28 @@ class OAuthTokenExchangeClient:
                     if resp_spiffe.status_code == 200:
                         resp = resp_spiffe
                         rtt_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+                if (
+                    resp.status_code in (400, 401)
+                    and prefer_spiffe_assertion
+                    and eff_secret
+                    and "spiffe" not in resp.text.lower()
+                ):
+                    sec_form = dict(form_data)
+                    sec_form.pop("client_assertion_type", None)
+                    sec_form.pop("client_assertion", None)
+                    sec_form["client_secret"] = eff_secret
+                    t_sec = time.perf_counter()
+                    resp_sec = httpx.post(
+                        tok_url,
+                        data=sec_form,
+                        headers=extra_hdrs,
+                        timeout=self.timeout,
+                        follow_redirects=False,
+                        trust_env=False,
+                    )
+                    if resp_sec.status_code == 200:
+                        resp = resp_sec
+                        rtt_ms = round((time.perf_counter() - t_sec) * 1000.0, 2)
                 if resp.status_code != 200:
                     raise OAuthSTSError(f"RFC 8693 exchange HTTP {resp.status_code} at {reported_url}: {resp.text}")
                 body = resp.json()
@@ -556,7 +804,7 @@ class OAuthTokenExchangeClient:
             if f"/realms/{self.realm}" in base
             else f"{base}/realms/{self.realm}/protocol/openid-connect/revoke"
         )
-        eff_secret = client_secret or self._client_secrets.get(client_id, "")
+        eff_secret = client_secret or self.get_client_secret(client_id)
         resp = httpx.post(
             rev_url,
             data={"client_id": client_id, "client_secret": eff_secret, "token": token},

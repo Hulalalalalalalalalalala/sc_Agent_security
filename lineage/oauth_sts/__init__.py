@@ -5,6 +5,7 @@ from lineage.oauth_sts.client import (
     OIDCTokenVerifier,
     TokenExchangeOutcome,
     VerifiedOIDCToken,
+    create_spiffe_client_assertion,
 )
 from lineage.oauth_sts.keycloak_realm import (
     DEFAULT_FLAT_OAUTH_SCOPES,
@@ -44,6 +45,7 @@ __all__ = [
     "TOKEN_TYPE_ID",
     "TokenExchangeOutcome",
     "VerifiedOIDCToken",
+    "create_spiffe_client_assertion",
     "generate_keycloak_realm_bundle",
     "spiffe_id_to_oauth_client_id",
 ]

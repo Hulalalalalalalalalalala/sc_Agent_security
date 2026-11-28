@@ -26,6 +26,7 @@ import datetime as dt
 import email.utils
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
@@ -61,6 +62,7 @@ FORBIDDEN_HOST_PORTS: Tuple[int, ...] = (
     8443,
     8491,
     8492,
+    8494,
     9001,
     19090,
 )
@@ -163,6 +165,7 @@ ROLE_SPECS: Dict[str, RoleSpec] = {
 WORKSPACE_ROLE_SLOTS: Dict[str, Tuple[str, ...]] = {
     "alpha": (
         "ca_federation",
+        "ca_audit",
         "directory_federation",
         "revocation_federation",
         "assistant-alice",
@@ -171,6 +174,7 @@ WORKSPACE_ROLE_SLOTS: Dict[str, Tuple[str, ...]] = {
     ),
     "beta": (
         "ca_federation",
+        "ca_audit",
         "directory_federation",
         "revocation_federation",
         "assistant-bob",
@@ -181,6 +185,7 @@ WORKSPACE_ROLE_SLOTS: Dict[str, Tuple[str, ...]] = {
     ),
     "pay": (
         "ca_federation",
+        "ca_audit",
         "directory_federation",
         "revocation_federation",
         "assistant-carol",
@@ -196,19 +201,26 @@ WORKSPACE_ROLE_SLOTS: Dict[str, Tuple[str, ...]] = {
 
 
 def get_role_slot_names(
-    role: str, topology: str = "travel", with_pi_agent: bool = False
+    role: str,
+    topology: str = "travel",
+    with_pi_agent: bool = False,
+    registry_mode: str = "federated",
 ) -> Tuple[str, ...]:
     if role not in ROLE_SPECS:
         raise ValueError(f"Unknown role: {role!r}")
     norm_top = (topology or "travel").strip().lower()
+    norm_reg = (registry_mode or "federated").strip().lower()
     if norm_top == "workspace":
         base_slots = WORKSPACE_ROLE_SLOTS[role]
         if role == "alpha" and with_pi_agent:
-            return (*base_slots, "pi-assistant-alice")
-        return base_slots
-    if norm_top == "travel":
-        return ROLE_SPECS[role].slot_names
-    raise ValueError(f"Unsupported topology {topology!r}; expected 'travel' or 'workspace'")
+            base_slots = (*base_slots, "pi-assistant-alice")
+    elif norm_top == "travel":
+        base_slots = ROLE_SPECS[role].slot_names
+    else:
+        raise ValueError(f"Unsupported topology {topology!r}; expected 'travel' or 'workspace'")
+    if norm_reg == "centralized" and role in ("beta", "pay"):
+        return tuple(s for s in base_slots if s != "directory_federation")
+    return base_slots
 
 _STRICT_IPV4_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$")
 _CROSS_DOMAIN_SUFFIXES = (
@@ -265,12 +277,73 @@ def validate_ipv4_address(
     return str(addr)
 
 
+_NETSH_RANGE_RE = re.compile(r"^\s*(\d{1,5})\s+(\d{1,5})(?:\s+\*?)?\s*$")
+_WSL2_EXCLUDED_PORT_CACHE: Optional[Tuple[Tuple[int, int], ...]] = None
+
+
+def parse_netsh_excluded_tcp_ranges(output: str) -> List[Tuple[int, int]]:
+    """Parse Windows `netsh.exe int ipv4 show excludedportrange protocol=tcp` output."""
+    ranges: List[Tuple[int, int]] = []
+    for raw_line in (output or "").splitlines():
+        m = _NETSH_RANGE_RE.match(raw_line)
+        if not m:
+            continue
+        start_p = int(m.group(1))
+        end_p = int(m.group(2))
+        if 1 <= start_p <= end_p <= 65535:
+            ranges.append((start_p, end_p))
+    return ranges
+
+
+def _is_wsl2_environment() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        with open("/proc/sys/kernel/osrelease", "r", encoding="utf-8") as fh:
+            rel = fh.read().lower()
+            return "microsoft" in rel or "wsl" in rel
+    except OSError:
+        return False
+
+
+def _get_wsl2_excluded_tcp_ranges() -> Tuple[Tuple[int, int], ...]:
+    global _WSL2_EXCLUDED_PORT_CACHE
+    if _WSL2_EXCLUDED_PORT_CACHE is not None:
+        return _WSL2_EXCLUDED_PORT_CACHE
+    if not _is_wsl2_environment():
+        _WSL2_EXCLUDED_PORT_CACHE = ()
+        return ()
+    for bin_name in (
+        "netsh.exe",
+        "/mnt/c/Windows/System32/netsh.exe",
+    ):
+        try:
+            proc = subprocess.run(
+                [bin_name, "int", "ipv4", "show", "excludedportrange", "protocol=tcp"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2.0,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                _WSL2_EXCLUDED_PORT_CACHE = tuple(parse_netsh_excluded_tcp_ranges(proc.stdout))
+                return _WSL2_EXCLUDED_PORT_CACHE
+        except (OSError, subprocess.SubprocessError):
+            continue
+    _WSL2_EXCLUDED_PORT_CACHE = ()
+    return ()
+
+
 def is_host_tcp_port_free(port: int, bind_host: str = "0.0.0.0") -> bool:
-    """Return True if `bind_host:port` is currently free to bind on this machine."""
+    """Return True if `bind_host:port` is free on this machine (including WSL2 Hyper-V excluded ranges)."""
+    p_int = int(port)
+    for r_start, r_end in _get_wsl2_excluded_tcp_ranges():
+        if r_start <= p_int <= r_end:
+            return False
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((bind_host, int(port)))
+            sock.bind((bind_host, p_int))
         return True
     except OSError:
         return False
@@ -309,6 +382,7 @@ def allocate_role_ports(
     reserved_ports: Iterable[int] = (),
     topology: str = "travel",
     with_pi_agent: bool = False,
+    registry_mode: str = "federated",
 ) -> Dict[str, int]:
     """Allocate per-machine local NodePorts for `role` without any global port convention.
 
@@ -319,7 +393,9 @@ def allocate_role_ports(
     if role not in ROLE_SPECS:
         raise ValueError(f"Unknown role: {role!r}")
     spec = ROLE_SPECS[role]
-    slots = get_role_slot_names(role, topology=topology, with_pi_agent=with_pi_agent)
+    slots = get_role_slot_names(
+        role, topology=topology, with_pi_agent=with_pi_agent, registry_mode=registry_mode
+    )
     start_port = int(spec.default_base_port if base_port is None else base_port)
     if start_port < NODEPORT_MIN or start_port > NODEPORT_MAX:
         raise ValueError(
@@ -370,7 +446,10 @@ def allocate_role_ports(
 
 
 def read_cluster_role_ports(
-    role: str, topology: Optional[str] = None, with_pi_agent: bool = False
+    role: str,
+    topology: Optional[str] = None,
+    with_pi_agent: bool = False,
+    registry_mode: str = "federated",
 ) -> Optional[Dict[str, int]]:
     """Read persisted local NodePort map from `Namespace/lineage-<role>` if cluster exists."""
     if role not in ROLE_SPECS:
@@ -404,7 +483,10 @@ def read_cluster_role_ports(
             if isinstance(parsed, Mapping) and parsed:
                 if topology is not None:
                     expected_slots = get_role_slot_names(
-                        role, topology=topology, with_pi_agent=with_pi_agent
+                        role,
+                        topology=topology,
+                        with_pi_agent=with_pi_agent,
+                        registry_mode=registry_mode,
                     )
                     if not all(s in parsed for s in expected_slots):
                         return None
@@ -450,6 +532,7 @@ def render_kind_cluster_config(
     role_ports: Optional[Mapping[str, int]] = None,
     topology: str = "travel",
     with_pi_agent: bool = False,
+    registry_mode: str = "federated",
 ) -> str:
     """Generate Kind `v1alpha4` YAML with local `extraPortMappings` and disjoint CIDRs."""
     if role not in ROLE_SPECS:
@@ -458,14 +541,20 @@ def render_kind_cluster_config(
     ports_map = (
         dict(role_ports)
         if role_ports is not None
-        else allocate_role_ports(role, topology=topology, with_pi_agent=with_pi_agent)
+        else allocate_role_ports(
+            role, topology=topology, with_pi_agent=with_pi_agent, registry_mode=registry_mode
+        )
     )
     port_mappings = []
     seen_ports: Set[int] = set()
     slots = (
         list(ports_map.keys())
         if role_ports is not None
-        else list(get_role_slot_names(role, topology=topology, with_pi_agent=with_pi_agent))
+        else list(
+            get_role_slot_names(
+                role, topology=topology, with_pi_agent=with_pi_agent, registry_mode=registry_mode
+            )
+        )
     )
     for slot in slots:
         if slot not in ports_map:
@@ -748,7 +837,7 @@ def _agent_or_tool_deployment_docs(
     agent_display_name: Optional[str] = None,
     enable_fault_injection: bool = False,
     specialist_instance: Optional[str] = None,
-    delegation_mode: str = "dual",
+    delegation_mode: str = "lct",
     local_sts_url: Optional[str] = None,
     peer_name: Optional[str] = None,
     peer_owner_sub: Optional[str] = None,
@@ -846,9 +935,9 @@ def _agent_or_tool_deployment_docs(
         list(app_liveness_cmd)
         if app_liveness_cmd is not None
         else [
-            "/app/.venv/bin/python3",
+            "/bin/bash",
             "-c",
-            "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9001/healthz', timeout=4)",
+            "exec 3<>/dev/tcp/127.0.0.1/9001 && printf 'GET /healthz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '",
         ]
     )
     app_container: Dict[str, Any] = {
@@ -953,26 +1042,26 @@ def _agent_or_tool_deployment_docs(
                             "livenessProbe": {
                                 "exec": {
                                     "command": [
-                                        "/app/.venv/bin/python3",
+                                        "/bin/bash",
                                         "-c",
-                                        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=4)",
+                                        "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /healthz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '",
                                     ]
                                 },
                                 "initialDelaySeconds": 15,
-                                "periodSeconds": 10,
+                                "periodSeconds": 15,
                                 "timeoutSeconds": 5,
                                 "failureThreshold": 6,
                             },
                             "readinessProbe": {
                                 "exec": {
                                     "command": [
-                                        "/app/.venv/bin/python3",
+                                        "/bin/bash",
                                         "-c",
-                                        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=4)",
+                                        "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /readyz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '",
                                     ]
                                 },
                                 "initialDelaySeconds": 2,
-                                "periodSeconds": 2,
+                                "periodSeconds": 8,
                                 "timeoutSeconds": 5,
                             },
                         },
@@ -1250,14 +1339,16 @@ def _domain_control_plane_docs(
     spec: RoleSpec,
     image: str,
     ca_fed_nodeport: int,
-    dir_fed_nodeport: int,
     rev_fed_nodeport: int,
     svid_ttl_seconds: int,
     require_pinned_anchors: bool,
+    ca_audit_nodeport: Optional[int] = None,
+    dir_fed_nodeport: Optional[int] = None,
     authorized_gateway_sa: Optional[str] = None,
     authorized_gateway_sas: Optional[Sequence[str]] = None,
     sts_enabled: bool = True,
     enable_oidc_jwks_on_ca: bool = False,
+    require_oidc_user_token: bool = False,
     registry_mode: str = "federated",
     include_directory: bool = True,
     audit_mode: Optional[str] = None,
@@ -1284,6 +1375,8 @@ def _domain_control_plane_docs(
         {"name": "TRUST_DOMAIN", "value": td},
         {"name": "ALLOWED_K8S_NAMESPACE", "value": ns},
         {"name": "CA_FEDERATION_PORT", "value": "8094"},
+        {"name": "CA_AUDIT_PORT", "value": "8494"},
+        {"name": "LCT_MTLS_RAM_DIR", "value": "/var/run/lct-mtls-ram"},
         {"name": "CA_KEY_MATERIAL_DIR", "value": "/var/run/lct-ca-keys"},
         {"name": "LCT_TRUST_ANCHORS_DIR", "value": "/etc/lct-anchors"},
         {
@@ -1292,6 +1385,8 @@ def _domain_control_plane_docs(
         },
         {"name": "LCT_WAIT_FOR_PEERS_ON_BOOT", "value": "false"},
     ]
+    if require_oidc_user_token:
+        ca_env.append({"name": "LCT_REQUIRE_OIDC_USER_TOKEN", "value": "true"})
     if authorized_gateway_sa:
         ca_env.append({"name": "AUTHORIZED_GATEWAY_SA", "value": authorized_gateway_sa})
     if authorized_gateway_sas:
@@ -1336,6 +1431,7 @@ def _domain_control_plane_docs(
                         "automountServiceAccountToken": False,
                         "securityContext": {"fsGroup": 2000},
                         "volumes": [
+                            {"name": "lct-mtls-ram", "emptyDir": {"medium": "Memory"}},
                             {
                                 "name": "ca-root-keys",
                                 "secret": {
@@ -1374,8 +1470,10 @@ def _domain_control_plane_docs(
                                 "ports": [
                                     {"containerPort": 8090, "name": "ca-internal"},
                                     {"containerPort": 8094, "name": "ca-fed-ro"},
+                                    {"containerPort": 8494, "name": "ca-audit-mtls"},
                                 ],
                                 "volumeMounts": [
+                                    {"name": "lct-mtls-ram", "mountPath": "/var/run/lct-mtls-ram"},
                                     {
                                         "name": "ca-root-keys",
                                         "mountPath": "/var/run/lct-ca-keys",
@@ -1414,7 +1512,10 @@ def _domain_control_plane_docs(
             "spec": {
                 "type": "ClusterIP",
                 "selector": {"app": ca_name},
-                "ports": [{"name": "ca-internal", "port": 8090, "targetPort": 8090}],
+                "ports": [
+                    {"name": "ca-internal", "port": 8090, "targetPort": 8090},
+                    {"name": "ca-audit-mtls", "port": 8494, "targetPort": 8494},
+                ],
             },
         },
         {
@@ -1434,6 +1535,29 @@ def _domain_control_plane_docs(
                 ],
             },
         },
+        *(
+            [
+                {
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": f"{ca_name}-audit", "namespace": ns},
+                    "spec": {
+                        "type": "NodePort",
+                        "selector": {"app": ca_name},
+                        "ports": [
+                            {
+                                "name": "ca-audit-mtls",
+                                "port": 8494,
+                                "targetPort": 8494,
+                                "nodePort": int(ca_audit_nodeport),
+                            }
+                        ],
+                    },
+                }
+            ]
+            if ca_audit_nodeport is not None
+            else []
+        ),
         # Revocation
         {
             "apiVersion": "v1",
@@ -1744,13 +1868,14 @@ def render_role_k8s_manifests(
     initial_locator_json: Optional[str] = None,
     sts_engine: str = "lightweight",
     keycloak_image: str = KEYCLOAK_IMAGE,
-    delegation_mode: str = "dual",
+    delegation_mode: str = "lct",
     topology: str = "travel",
     registry_mode: str = "federated",
     audit_mode: Optional[str] = None,
     with_pi_agent: bool = False,
     pi_agent_image: str = "lineage-pi-agent:m11",
     pi_llm_model: str = "qwen2.5:3b",
+    enable_fault_injection: bool = False,
 ) -> str:
     """Render complete multi-document YAML manifest for a single multi-host role (zero peer IPs/ports/FQDNs)."""
     if role not in ROLE_SPECS:
@@ -1776,7 +1901,9 @@ def render_role_k8s_manifests(
     ports = (
         dict(role_ports)
         if role_ports is not None
-        else allocate_role_ports(role, topology=norm_top, with_pi_agent=with_pi_agent)
+        else allocate_role_ports(
+            role, topology=norm_top, with_pi_agent=with_pi_agent, registry_mode=norm_reg
+        )
     )
     eff_sts_engine = (sts_engine or "lightweight").strip().lower()
     if eff_sts_engine not in ("keycloak", "lightweight", "none"):
@@ -1887,6 +2014,14 @@ def render_role_k8s_manifests(
                                             {
                                                 "name": "LCT_NODE_LOCATOR_FILE",
                                                 "value": "/etc/lct-node-locator/locator.json",
+                                            },
+                                            {
+                                                "name": "LCT_SEEDS_DIR",
+                                                "value": "/etc/lct-seeds",
+                                            },
+                                            {
+                                                "name": "LCT_PERSISTED_DESCRIPTORS_FILE",
+                                                "value": "/etc/lct-descriptors/descriptors.json",
                                             },
                                             {
                                                 "name": "CA_FEDERATION_PORT",
@@ -2135,12 +2270,14 @@ def render_role_k8s_manifests(
                 spec=spec,
                 image=image,
                 ca_fed_nodeport=ports["ca_federation"],
+                ca_audit_nodeport=ports.get("ca_audit"),
                 dir_fed_nodeport=ports["directory_federation"],
                 rev_fed_nodeport=ports["revocation_federation"],
                 svid_ttl_seconds=svid_ttl_seconds,
                 require_pinned_anchors=require_pinned_anchors,
                 authorized_gateway_sa="e2e-user-gateway",
                 sts_enabled=sts_enabled,
+                require_oidc_user_token=(norm_top == "workspace" and sts_enabled),
                 registry_mode=norm_reg,
                 include_directory=True,
                 audit_mode=eff_audit_mode,
@@ -2168,7 +2305,7 @@ def render_role_k8s_manifests(
                     supported_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
                     agent_priority=10,
                     agent_display_name="Alice Workspace Assistant",
-                    enable_fault_injection=True,
+                    enable_fault_injection=enable_fault_injection,
                     delegation_mode=delegation_mode,
                     local_sts_url=local_sts,
                     peer_name="alice",
@@ -2208,7 +2345,7 @@ def render_role_k8s_manifests(
                         supported_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
                         agent_priority=10,
                         agent_display_name="Alice Pi Workspace Assistant (@mariozechner/pi-agent-core)",
-                        enable_fault_injection=True,
+                        enable_fault_injection=enable_fault_injection,
                         delegation_mode=delegation_mode,
                         local_sts_url=local_sts,
                         peer_name="alice",
@@ -2240,7 +2377,7 @@ def render_role_k8s_manifests(
                     agent_skills="travel.orchestrate",
                     agent_priority=10,
                     agent_display_name="Orchestrator Alpha",
-                    enable_fault_injection=True,
+                    enable_fault_injection=enable_fault_injection,
                     delegation_mode=delegation_mode,
                     local_sts_url=local_sts,
                     registry_mode=norm_reg,
@@ -2272,6 +2409,8 @@ def render_role_k8s_manifests(
                 "value": "/etc/lct-descriptors/descriptors.json",
             },
             {"name": "OLLAMA_BASE_URL", "value": llm_url},
+            {"name": "LLM_BASE_URL", "value": llm_url},
+            {"name": "LLM_API_KEY_FILE", "value": "/var/run/lct-llm/api_key"},
             {"name": "LLM_MODEL", "value": llm_model},
             {
                 "name": "LCT_MTLS_RAM_DIR",
@@ -2290,6 +2429,7 @@ def render_role_k8s_manifests(
                 "value": str(int(svid_ttl_seconds)),
             },
             {"name": "ALPHA_CA_URL", "value": local_ca},
+            {"name": "ALPHA_CA_AUDIT_URL", "value": f"https://alpha-ca.{ns}.svc.cluster.local:8494"},
             {"name": "ALPHA_DIR_URL", "value": local_dir},
             {"name": "ALPHA_REV_URL", "value": local_rev},
         ]
@@ -2325,6 +2465,14 @@ def render_role_k8s_manifests(
                                 "securityContext": {"fsGroup": 2000},
                                 "volumes": [
                                     {"name": "lct-mtls-ram", "emptyDir": {"medium": "Memory"}},
+                                    {
+                                        "name": "lct-llm-api-key",
+                                        "secret": {
+                                            "secretName": "lct-llm-api-key",
+                                            "defaultMode": 0o440,
+                                            "optional": True,
+                                        },
+                                    },
                                     {
                                         "name": "lct-oauth-credentials",
                                         "secret": {
@@ -2376,6 +2524,11 @@ def render_role_k8s_manifests(
                                                 "mountPath": "/var/run/lct-mtls-ram",
                                             },
                                             {
+                                                "name": "lct-llm-api-key",
+                                                "mountPath": "/var/run/lct-llm",
+                                                "readOnly": True,
+                                            },
+                                            {
                                                 "name": "lct-oauth-credentials",
                                                 "mountPath": "/var/run/lct-oauth",
                                                 "readOnly": True,
@@ -2418,13 +2571,15 @@ def render_role_k8s_manifests(
                 spec=spec,
                 image=image,
                 ca_fed_nodeport=ports["ca_federation"],
-                dir_fed_nodeport=ports["directory_federation"],
+                ca_audit_nodeport=ports.get("ca_audit"),
+                dir_fed_nodeport=ports.get("directory_federation"),
                 rev_fed_nodeport=ports["revocation_federation"],
                 svid_ttl_seconds=svid_ttl_seconds,
                 require_pinned_anchors=require_pinned_anchors,
                 authorized_gateway_sa=("beta-user-gateway" if norm_top == "workspace" else None),
                 sts_enabled=sts_enabled,
                 enable_oidc_jwks_on_ca=(norm_top == "workspace" and sts_enabled),
+                require_oidc_user_token=(norm_top == "workspace" and sts_enabled),
                 registry_mode=norm_reg,
                 include_directory=(norm_reg == "federated"),
                 audit_mode=eff_audit_mode,
@@ -2457,7 +2612,7 @@ def render_role_k8s_manifests(
                     supported_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
                     agent_priority=10,
                     agent_display_name="Bob Workspace Assistant",
-                    enable_fault_injection=True,
+                    enable_fault_injection=enable_fault_injection,
                     specialist_instance="primary",
                     delegation_mode=delegation_mode,
                     local_sts_url=local_sts,
@@ -2490,7 +2645,7 @@ def render_role_k8s_manifests(
                     supported_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
                     agent_priority=20,
                     agent_display_name="Bob Standby Assistant",
-                    enable_fault_injection=True,
+                    enable_fault_injection=enable_fault_injection,
                     specialist_instance="backup",
                     delegation_mode=delegation_mode,
                     local_sts_url=local_sts,
@@ -2523,7 +2678,7 @@ def render_role_k8s_manifests(
                     supported_tools="legal_redline_review,sast_scan",
                     agent_priority=10,
                     agent_display_name="Dave Deep-Analysis Assistant",
-                    enable_fault_injection=True,
+                    enable_fault_injection=enable_fault_injection,
                     delegation_mode=delegation_mode,
                     local_sts_url=local_sts,
                     peer_name="dave",
@@ -2636,26 +2791,26 @@ def render_role_k8s_manifests(
                                             "livenessProbe": {
                                                 "exec": {
                                                     "command": [
-                                                        "/app/.venv/bin/python3",
+                                                        "/bin/bash",
                                                         "-c",
-                                                        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=4)",
+                                                        "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /healthz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '",
                                                     ]
                                                 },
                                                 "initialDelaySeconds": 15,
-                                                "periodSeconds": 10,
+                                                "periodSeconds": 15,
                                                 "timeoutSeconds": 5,
                                                 "failureThreshold": 6,
                                             },
                                             "readinessProbe": {
                                                 "exec": {
                                                     "command": [
-                                                        "/app/.venv/bin/python3",
+                                                        "/bin/bash",
                                                         "-c",
-                                                        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=4)",
+                                                        "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /readyz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '",
                                                     ]
                                                 },
                                                 "initialDelaySeconds": 2,
-                                                "periodSeconds": 2,
+                                                "periodSeconds": 8,
                                                 "timeoutSeconds": 5,
                                             },
                                         }
@@ -2703,7 +2858,7 @@ def render_role_k8s_manifests(
                 agent_skills="travel.flight",
                 agent_priority=10,
                 agent_display_name="Flight Specialist B1",
-                enable_fault_injection=True,
+                enable_fault_injection=enable_fault_injection,
                 delegation_mode=delegation_mode,
                 local_sts_url=local_sts,
                 allowed_scanner_spiffe_ids="spiffe://org-beta.io/ns/lineage-beta/sa/assistant-dave",
@@ -2730,7 +2885,7 @@ def render_role_k8s_manifests(
                 agent_skills="travel.hotel",
                 agent_priority=10,
                 agent_display_name="Hotel Specialist Primary B2",
-                enable_fault_injection=True,
+                enable_fault_injection=enable_fault_injection,
                 specialist_instance="primary",
                 delegation_mode=delegation_mode,
                 local_sts_url=local_sts,
@@ -2758,7 +2913,7 @@ def render_role_k8s_manifests(
                 agent_skills="travel.hotel",
                 agent_priority=20,
                 agent_display_name="Hotel Specialist Backup B2-Sub",
-                enable_fault_injection=True,
+                enable_fault_injection=enable_fault_injection,
                 specialist_instance="backup",
                 delegation_mode=delegation_mode,
                 local_sts_url=local_sts,
@@ -2796,12 +2951,14 @@ def render_role_k8s_manifests(
             spec=spec,
             image=image,
             ca_fed_nodeport=ports["ca_federation"],
-            dir_fed_nodeport=ports["directory_federation"],
+            ca_audit_nodeport=ports.get("ca_audit"),
+            dir_fed_nodeport=ports.get("directory_federation"),
             rev_fed_nodeport=ports["revocation_federation"],
             svid_ttl_seconds=svid_ttl_seconds,
             require_pinned_anchors=require_pinned_anchors,
             sts_enabled=sts_enabled,
             enable_oidc_jwks_on_ca=(norm_top == "workspace" and sts_enabled),
+            require_oidc_user_token=(norm_top == "workspace" and sts_enabled),
             registry_mode=norm_reg,
             include_directory=(norm_reg == "federated"),
             audit_mode=eff_audit_mode,
@@ -2834,7 +2991,7 @@ def render_role_k8s_manifests(
                 supported_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
                 agent_priority=10,
                 agent_display_name="Carol Commercial Assistant",
-                enable_fault_injection=True,
+                enable_fault_injection=enable_fault_injection,
                 specialist_instance="primary",
                 delegation_mode=delegation_mode,
                 local_sts_url=local_sts,
@@ -2867,7 +3024,7 @@ def render_role_k8s_manifests(
                 supported_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
                 agent_priority=20,
                 agent_display_name="Carol Standby Assistant",
-                enable_fault_injection=True,
+                enable_fault_injection=enable_fault_injection,
                 specialist_instance="backup",
                 delegation_mode=delegation_mode,
                 local_sts_url=local_sts,
@@ -2928,7 +3085,7 @@ def render_role_k8s_manifests(
             agent_skills="settlement.converge",
             agent_priority=10,
             agent_display_name="Settlement Converger C",
-            enable_fault_injection=True,
+            enable_fault_injection=enable_fault_injection,
             delegation_mode=delegation_mode,
             local_sts_url=local_sts,
             registry_mode=norm_reg,
@@ -3249,6 +3406,31 @@ def _ensure_in_memory_oauth_secret(
     return {"role": role, "sts_engine": eng, "status": "applied"}
 
 
+def _ensure_in_memory_llm_secret(role: str, api_key: str) -> Dict[str, Any]:
+    """Create or update `Secret/lct-llm-api-key` directly via stdin without writing key to disk/logs."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return {"role": role, "llm_secret": "skipped_empty"}
+    if role == "audit":
+        return {"role": role, "llm_secret": "skipped_for_audit"}
+    spec = ROLE_SPECS[role]
+    sec_doc = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "lct-llm-api-key", "namespace": spec.namespace},
+        "type": "Opaque",
+        "stringData": {"api_key": clean_key},
+    }
+    subprocess.run(
+        ["kubectl", "--context", spec.kube_context, "apply", "-f", "-"],
+        input=json.dumps(sec_doc),
+        text=True,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    return {"role": role, "llm_secret": "applied"}
+
+
 def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="LCT Multi-Host Config & Bootstrap Utility")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -3262,12 +3444,14 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_alloc.add_argument("--port-override", action="append", default=[])
     p_alloc.add_argument("--check-host-free", action="store_true")
     p_alloc.add_argument("--topology", default="travel")
+    p_alloc.add_argument("--registry-mode", default="federated")
     p_alloc.add_argument("--with-pi-agent", action="store_true")
 
     p_kind = sub.add_parser("kind-config")
     p_kind.add_argument("--role", required=True)
     p_kind.add_argument("--ports-json", default="")
     p_kind.add_argument("--topology", default="travel")
+    p_kind.add_argument("--registry-mode", default="federated")
     p_kind.add_argument("--with-pi-agent", action="store_true")
 
     p_dns = sub.add_parser("sanitize-coredns")
@@ -3283,6 +3467,10 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_oauth.add_argument("--regenerate", action="store_true")
     p_oauth.add_argument("--oauth-creds-file", default="")
 
+    p_llm = sub.add_parser("ensure-llm-secret")
+    p_llm.add_argument("--role", required=True)
+    p_llm.add_argument("--llm-api-key-file", default="")
+
     p_man = sub.add_parser("render-manifest")
     p_man.add_argument("--role", required=True)
     p_man.add_argument("--image", default="lineage-lct:m7")
@@ -3294,13 +3482,14 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_man.add_argument("--seed", action="append", default=[])
     p_man.add_argument("--sts-engine", default="lightweight")
     p_man.add_argument("--keycloak-image", default=KEYCLOAK_IMAGE)
-    p_man.add_argument("--delegation-mode", default="dual")
+    p_man.add_argument("--delegation-mode", default="lct")
     p_man.add_argument("--topology", default="travel")
     p_man.add_argument("--registry-mode", default="federated")
     p_man.add_argument("--audit-mode", default="")
     p_man.add_argument("--with-pi-agent", action="store_true")
     p_man.add_argument("--pi-agent-image", default="lineage-pi-agent:m11")
     p_man.add_argument("--pi-llm-model", default="qwen2.5:3b")
+    p_man.add_argument("--enable-fault-injection", action="store_true")
     p_man.add_argument(
         "--skip-configmap",
         action="store_true",
@@ -3324,7 +3513,10 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         out_map: Dict[str, Dict[str, int]] = {}
         for idx, r in enumerate(roles):
             existing = read_cluster_role_ports(
-                r, topology=args.topology, with_pi_agent=bool(args.with_pi_agent)
+                r,
+                topology=args.topology,
+                with_pi_agent=bool(args.with_pi_agent),
+                registry_mode=args.registry_mode,
             )
             if existing is not None:
                 out_map[r] = existing
@@ -3339,6 +3531,7 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 reserved_ports=reserved,
                 topology=args.topology,
                 with_pi_agent=bool(args.with_pi_agent),
+                registry_mode=args.registry_mode,
             )
             out_map[r] = r_ports
             reserved.update(r_ports.values())
@@ -3353,6 +3546,7 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 role_ports=rp,
                 topology=args.topology,
                 with_pi_agent=bool(args.with_pi_agent),
+                registry_mode=args.registry_mode,
             )
         )
         return 0
@@ -3381,6 +3575,19 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(res_oauth))
         return 0
 
+    if args.cmd == "ensure-llm-secret":
+        llm_key = ""
+        if args.llm_api_key_file:
+            with open(args.llm_api_key_file, "r", encoding="utf-8") as fh:
+                llm_key = fh.read().strip()
+        elif os.environ.get("LCT_LLM_API_KEY"):
+            llm_key = os.environ["LCT_LLM_API_KEY"].strip()
+        elif not sys.stdin.isatty():
+            llm_key = sys.stdin.read().strip()
+        res_llm = _ensure_in_memory_llm_secret(role=args.role, api_key=llm_key)
+        print(json.dumps(res_llm))
+        return 0
+
     if args.cmd == "render-manifest":
         from lineage.common.locators import normalize_seed_endpoint
 
@@ -3388,7 +3595,10 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
             json.loads(args.ports_json)
             if args.ports_json.strip()
             else read_cluster_role_ports(
-                args.role, topology=args.topology, with_pi_agent=bool(args.with_pi_agent)
+                args.role,
+                topology=args.topology,
+                with_pi_agent=bool(args.with_pi_agent),
+                registry_mode=args.registry_mode,
             )
         )
         seeds = [normalize_seed_endpoint(s) for s in (args.seed or []) if s and s.strip()]
@@ -3412,6 +3622,7 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 with_pi_agent=bool(args.with_pi_agent),
                 pi_agent_image=args.pi_agent_image,
                 pi_llm_model=args.pi_llm_model,
+                enable_fault_injection=bool(args.enable_fault_injection),
             )
         )
         return 0

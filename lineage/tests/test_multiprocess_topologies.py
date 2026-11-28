@@ -250,6 +250,7 @@ def _generic_agent_handler(
             target_mcp_url=str(body["mcp_url"]),
             tool_name=str(body["tool"]),
             arguments=body.get("arguments") or {},
+            request_id=req_id,
         )
         return st, out
 
@@ -797,7 +798,12 @@ class TestMultiProcessTopologies(unittest.TestCase):
     # Topology 2: N-to-1 High-Concurrency DAG Isolation + Fagin Multi-Path Revocation
     # -------------------------------------------------------------------------
     def test_02_many_to_one_high_concurrency_isolation_and_fagin_dag_revocation(self) -> None:
-        users = ["user:alice", "user:bob", "user:carol", "user:dave"]
+        users = [
+            "user:alice@org-alpha.io",
+            "user:bob@org-alpha.io",
+            "user:carol@org-alpha.io",
+            "user:dave@org-alpha.io",
+        ]
         cities = ["New York", "London", "Tokyo", "Paris"]
 
         def _run_single_diamond_dag(idx: int) -> Tuple[str, str, Dict[str, Any]]:
@@ -936,7 +942,7 @@ class TestMultiProcessTopologies(unittest.TestCase):
             param_whitelist={"city": ["Tokyo"]},
         )
         tok_fagin = self._mint_and_log_root(
-            tid_fagin, "user:carol", self.coord_a, p_fagin
+            tid_fagin, "user:carol@org-alpha.io", self.coord_a, p_fagin
         )
         self._post_to_agent(
             self.coord_a,
@@ -999,7 +1005,7 @@ class TestMultiProcessTopologies(unittest.TestCase):
         self.root_audit_emitter.emit(
             AuditEventType.REVOCATION_ISSUED,
             tid_fagin,
-            "user:carol",
+            "user:carol@org-alpha.io",
             f"/{tid_fagin}/CoordA/B2",
             1,
             0,
@@ -1067,7 +1073,7 @@ class TestMultiProcessTopologies(unittest.TestCase):
 
         # 1. M-to-N Cycle Detection over real OS processes: CoordA -> FlightPrimary -> CoordA (403!)
         tok_cycle = self._mint_and_log_root(
-            "mp-m2n-cycle", "user:alice", self.coord_a, p_mesh, max_depth=4
+            "mp-m2n-cycle", "user:alice@org-alpha.io", self.coord_a, p_mesh, max_depth=4
         )
         cycle_resp = self._post_to_agent(
             self.coord_a,
@@ -1093,7 +1099,7 @@ class TestMultiProcessTopologies(unittest.TestCase):
 
         # 2. M-to-N Max-Depth Enforcement (`max_depth=1`: CoordA -> FlightPrimary -> LeafD blocked!)
         tok_depth = self._mint_and_log_root(
-            "mp-m2n-depth", "user:alice", self.coord_a, p_mesh, max_depth=1
+            "mp-m2n-depth", "user:alice@org-alpha.io", self.coord_a, p_mesh, max_depth=1
         )
         depth_resp = self._post_to_agent(
             self.coord_a,
@@ -1122,7 +1128,7 @@ class TestMultiProcessTopologies(unittest.TestCase):
         self.assertFalse(self.proc_flight_primary.is_alive())
 
         tok_graft = self._mint_and_log_root(
-            "mp-m2n-graft", "user:alice", self.coord_a, p_mesh, max_depth=4
+            "mp-m2n-graft", "user:alice@org-alpha.io", self.coord_a, p_mesh, max_depth=4
         )
         graft_resp = self._post_to_agent(
             self.coord_a,
@@ -1178,7 +1184,7 @@ class TestMultiProcessTopologies(unittest.TestCase):
         hook_url = hook_srv.start()
         try:
             tok_skip = self._mint_and_log_root(
-                "mp-m2n-skip", "user:alice", self.coord_a, p_mesh, max_depth=4
+                "mp-m2n-skip", "user:alice@org-alpha.io", self.coord_a, p_mesh, max_depth=4
             )
             # Note: MidRelay will be terminated mid-request, so CoordA->MidRelay HTTP socket drops,
             # while LeafD delivers its signed SkipLevelReceipt directly to CoordA!
@@ -1214,7 +1220,7 @@ class TestMultiProcessTopologies(unittest.TestCase):
 
         # Query CoordA's skip-level inbox (wait briefly for LeafD's async HTTP return after MidRelay SIGKILL)
         tok_inspect = self._mint_and_log_root(
-            "mp-m2n-inspect", "user:alice", self.coord_a, p_mesh
+            "mp-m2n-inspect", "user:alice@org-alpha.io", self.coord_a, p_mesh
         )
         skip_items: List[Dict[str, Any]] = []
         for _ in range(30):

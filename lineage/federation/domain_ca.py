@@ -31,7 +31,12 @@ from lineage.common.crypto import (
     sha256_b64url,
 )
 from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
-from lineage.common.mtls import MTLSError, X509DomainAuthority
+from lineage.common.mtls import (
+    MTLSError,
+    WorkloadMTLSBundle,
+    X509DomainAuthority,
+    X509FederationTrustStore,
+)
 from lineage.federation.anchors import compute_bundle_trust_anchor
 from lineage.federation.locators import (
     DomainDescriptorStore,
@@ -40,7 +45,7 @@ from lineage.federation.locators import (
     ingest_descriptor_http_request,
 )
 from lineage.identity import IdentityError, TrustBundleResolver, TrustDomainCA
-from lineage.k8s.bootstrap_services import K8sServiceAccountVerifier, _extract_bearer
+from lineage.common.k8s_sa import K8sServiceAccountVerifier, _extract_bearer
 from lineage.protocol import (
     ContinuationBudgetError,
     DPoPError,
@@ -127,6 +132,8 @@ class AutonomousDomainCAService:
         authorized_auditors: Iterable[str] = (),
         consent_issuer_policy: Optional[Mapping[str, Tuple[str, Iterable[str]]] | str] = None,
         max_tracked_roots: int = 16_384,
+        audit_port: Optional[int] = None,
+        mtls_trust_store: Optional[X509FederationTrustStore] = None,
     ) -> None:
         self.trust_domain = trust_domain
         self.allowed_k8s_namespace = allowed_k8s_namespace
@@ -201,6 +208,7 @@ class AutonomousDomainCAService:
             allowed_audiences=allowed_audiences or default_auds
         )
         self._pop_replay_cache = JTIReplayCache(ttl_seconds=300.0)
+        self._hop0_oidc_replay_cache = JTIReplayCache(ttl_seconds=900.0)
         remote_collector = (
             AuditCollectorClient(
                 audit_collector_url or "",
@@ -234,16 +242,79 @@ class AutonomousDomainCAService:
             if federation_port is not None
             else None
         )
+        self.audit_mtls_bundle: Optional[WorkloadMTLSBundle] = None
+        self._audit_tls_kp: Optional[KeyPair] = None
+        self._audit_dns_names = (
+            f"{domain_short}-ca.{allowed_k8s_namespace}.svc.cluster.local",
+            f"{domain_short}-ca.{allowed_k8s_namespace}.svc",
+            f"{domain_short}-ca.{trust_domain}",
+            "localhost",
+        )
+        if audit_port is not None:
+            self._audit_tls_kp = KeyPair.generate("ES256")
+            eff_x509_store = (
+                mtls_trust_store if mtls_trust_store is not None else X509FederationTrustStore()
+            )
+            eff_x509_store.register_domain_root_pem(trust_domain, self.x509_ca.export_root_pem())
+            audit_leaf_pem = self.x509_ca.issue_x509_svid(
+                f"spiffe://{trust_domain}/authority/root",
+                self._audit_tls_kp.public_jwk(),
+                ttl_seconds=3600.0,
+                dns_names=self._audit_dns_names,
+            )
+            self.audit_mtls_bundle = WorkloadMTLSBundle(
+                spiffe_id=f"spiffe://{trust_domain}/authority/root",
+                keypair=self._audit_tls_kp,
+                leaf_cert_pem=audit_leaf_pem,
+                trust_store=eff_x509_store,
+            )
+        self.audit_http: Optional[ManagedHTTPService] = (
+            ManagedHTTPService(
+                service_name=f"domain-ca-audit-{trust_domain}",
+                dispatcher=self._dispatch_audit_mtls,
+                host=host,
+                port=int(audit_port),
+                ssl_context_provider=(
+                    self.audit_mtls_bundle.server_ssl_context_provider(require_client_cert=True)
+                    if self.audit_mtls_bundle is not None
+                    else None
+                ),
+                peer_cert_verifier=(
+                    self.audit_mtls_bundle.trust_store.verify_peer_der_cert
+                    if self.audit_mtls_bundle is not None
+                    else None
+                ),
+            )
+            if audit_port is not None
+            else None
+        )
+
+    def renew_audit_tls(self, ttl_seconds: float = 3600.0) -> None:
+        if self.audit_mtls_bundle is None or self._audit_tls_kp is None:
+            return
+        new_leaf = self.x509_ca.issue_x509_svid(
+            f"spiffe://{self.trust_domain}/authority/root",
+            self._audit_tls_kp.public_jwk(),
+            ttl_seconds=float(ttl_seconds),
+            dns_names=self._audit_dns_names,
+        )
+        self.audit_mtls_bundle.update_svid(leaf_cert_pem=new_leaf)
 
     def start(self) -> str:
         url = self.http.start()
         if self.federation_http is not None:
             self.federation_http.start()
+        if self.audit_http is not None:
+            self.audit_http.start()
         return url
 
     def stop(self) -> None:
         if self._audit_emitter is not None:
             self._audit_emitter.stop()
+        if self.audit_http is not None:
+            self.audit_http.stop()
+        if self.audit_mtls_bundle is not None:
+            self.audit_mtls_bundle.cleanup()
         if self.federation_http is not None:
             self.federation_http.stop()
         self.http.stop()
@@ -255,6 +326,10 @@ class AutonomousDomainCAService:
     @property
     def federation_base_url(self) -> Optional[str]:
         return self.federation_http.base_url if self.federation_http is not None else None
+
+    @property
+    def audit_base_url(self) -> Optional[str]:
+        return self.audit_http.base_url if self.audit_http is not None else None
 
     @property
     def trust_anchor(self) -> str:
@@ -297,6 +372,7 @@ class AutonomousDomainCAService:
         rh = root.block_hash()
         rec = {
             "root_block_hash": rh,
+            "jti": root.jti,
             "task_id": root.task_id,
             "sub": root.sub,
             "delegate_spiffe_id": root.delegate_spiffe_id,
@@ -355,6 +431,7 @@ class AutonomousDomainCAService:
             self._record_issued_root(prior_root)
             return {
                 "root_block_hash": prior_root.block_hash(),
+                "jti": prior_root.jti,
                 "task_id": prior_root.task_id,
                 "sub": prior_root.sub,
                 "delegate_spiffe_id": prior_root.delegate_spiffe_id,
@@ -432,13 +509,6 @@ class AutonomousDomainCAService:
                 self.descriptor_store,
                 on_descriptor_learned=self.on_descriptor_learned,
             )
-        if req.method == "GET" and req.path == "/v1/audit/local":
-            return self._audit_emitter.local_store.serve_http_query(
-                req,
-                self.federation_trust_resolver,
-                node_spiffe_id=self.ca.root_authority_spiffe_id,
-                require_task_id=True,
-            )
         return (
             403,
             {
@@ -447,6 +517,41 @@ class AutonomousDomainCAService:
             },
             {},
         )
+
+    def _dispatch_audit_mtls(
+        self, req: HTTPRequestContext
+    ) -> Tuple[int, Any, Dict[str, str]]:
+        """Dedicated mutual-TLS 1.3 CA audit listener (`:8494`, `ca_audit` locator)."""
+        if req.method == "GET" and req.path == "/healthz":
+            return (
+                200,
+                {
+                    "status": "ok",
+                    "trust_domain": self.trust_domain,
+                    "mode": "ca_audit_mtls",
+                },
+                {},
+            )
+        if req.method == "GET" and req.path == "/v1/audit/local":
+            if not req.peer_spiffe_id:
+                return 403, {"error": "mtls_client_cert_required"}, {}
+            q_mode = (req.header("X-LCT-Audit-Mode") or "").strip()
+            if q_mode == "workload":
+                q_svid = (req.header("X-LCT-Audit-SVID") or "").strip()
+                if q_svid:
+                    try:
+                        c_svid = self.federation_trust_resolver.verify_workload_svid(q_svid)
+                        if str(c_svid.get("sub") or "") != req.peer_spiffe_id:
+                            return 403, {"error": "mtls_audit_caller_mismatch"}, {}
+                    except Exception:
+                        pass
+            return self._audit_emitter.local_store.serve_http_query(
+                req,
+                self.federation_trust_resolver,
+                node_spiffe_id=self.ca.root_authority_spiffe_id,
+                require_task_id=True,
+            )
+        return 403, {"error": "ca_audit_mtls_read_only"}, {}
 
     def _dispatch(self, req: HTTPRequestContext) -> Tuple[int, Any, Dict[str, str]]:
         if req.method == "GET" and req.path == "/healthz":
@@ -629,6 +734,15 @@ class AutonomousDomainCAService:
                     },
                     {},
                 )
+            if getattr(verified_owner, "act", None) is not None:
+                return (
+                    403,
+                    {
+                        "error": "CONSENT_EXCHANGED_TOKEN_FORBIDDEN",
+                        "detail": "Exchanged actor tokens (act != None) cannot mint Hop-0 human owner consent",
+                    },
+                    {},
+                )
             if verified_owner.canonical_lct_sub != bound_owner_sub:
                 return (
                     403,
@@ -650,12 +764,30 @@ class AutonomousDomainCAService:
                         },
                         {},
                     )
-                if perms_c.max_amount is not None and float(perms_c.max_amount) != 0.0:
+                if perms_c.max_amount is None or float(perms_c.max_amount) != 0.0:
                     return (
                         403,
                         {
                             "error": "CONSENT_MAX_AMOUNT_FORBIDDEN",
-                            "detail": "Co-authorization consent tokens cannot carry positive max_amount spend authority",
+                            "detail": "Co-authorization consent tokens must explicitly specify max_amount=0.0 (no spend authority)",
+                        },
+                        {},
+                    )
+                if int(perms_c.max_calls) < 1 or int(perms_c.max_calls) > 16:
+                    return (
+                        403,
+                        {
+                            "error": "CONSENT_MAX_CALLS_EXCEEDED",
+                            "detail": f"Co-authorization consent max_calls={perms_c.max_calls} must be within [1, 16]",
+                        },
+                        {},
+                    )
+                if "*" in perms_c.methods:
+                    return (
+                        403,
+                        {
+                            "error": "CONSENT_WILDCARD_METHOD_FORBIDDEN",
+                            "detail": "Wildcard method '*' is forbidden in co-authorization consent tokens",
                         },
                         {},
                     )
@@ -671,9 +803,22 @@ class AutonomousDomainCAService:
                         },
                         {},
                     )
+                consent_task_id = str(body["task_id"])
+                consent_nonce = str(body.get("consent_jti") or "").strip()
+                if consent_nonce:
+                    c_replay_key = f"consent:{consent_task_id}:{verified_owner.issuer}:{consent_nonce}"
+                    if not self._hop0_oidc_replay_cache.check_and_record(c_replay_key):
+                        return (
+                            409,
+                            {
+                                "error": "CONSENT_OIDC_REPLAY_REJECTED",
+                                "detail": f"Consent nonce already consumed for task {consent_task_id!r}",
+                            },
+                            {},
+                        )
                 consent_tok = mint_root_token(
                     self.ca,
-                    task_id=str(body["task_id"]),
+                    task_id=consent_task_id,
                     sub=bound_owner_sub,
                     sender_jkt=str(body["sender_jkt"]),
                     first_hop_spiffe_id=str(body["first_hop_spiffe_id"]),
@@ -795,6 +940,15 @@ class AutonomousDomainCAService:
                         },
                         {},
                     )
+                if getattr(verified_oidc, "act", None) is not None:
+                    return (
+                        403,
+                        {
+                            "error": "oidc_exchanged_token_forbidden",
+                            "detail": "Exchanged actor tokens (act != None) cannot be used as Hop-0 human user_oidc_token",
+                        },
+                        {},
+                    )
                 if resolved_sub and resolved_sub != verified_oidc.canonical_lct_sub:
                     return (
                         403,
@@ -826,9 +980,23 @@ class AutonomousDomainCAService:
                 if max_depth_raw < 1 or max_depth_raw > 16:
                     raise ValueError("max_depth must be within [1, 16]")
                 perms = PermissionLattice.from_dict(body["permissions"])
+                mint_task_id = str(body["task_id"])
+                if hop0_oidc_detail and hop0_oidc_detail.get("oidc_jti"):
+                    r_replay_key = (
+                        f"root:{mint_task_id}:{hop0_oidc_detail['oidc_issuer']}:{hop0_oidc_detail['oidc_jti']}"
+                    )
+                    if not self._hop0_oidc_replay_cache.check_and_record(r_replay_key):
+                        return (
+                            409,
+                            {
+                                "error": "oidc_jti_replay_rejected",
+                                "detail": f"Hop-0 OIDC jti already consumed for task {mint_task_id!r}",
+                            },
+                            {},
+                        )
                 tok = mint_root_token(
                     self.ca,
-                    task_id=str(body["task_id"]),
+                    task_id=mint_task_id,
                     sub=resolved_sub,
                     sender_jkt=str(body["sender_jkt"]),
                     first_hop_spiffe_id=str(body["first_hop_spiffe_id"]),
@@ -915,6 +1083,15 @@ class AutonomousDomainCAService:
                     verified_oidc = self.oidc_verifier.verify_jwt(raw_oidc_token)
                 except Exception as exc:
                     return 401, {"error": "invalid_user_oidc_token", "detail": str(exc)}, {}
+                if getattr(verified_oidc, "act", None) is not None:
+                    return (
+                        403,
+                        {
+                            "error": "oidc_exchanged_token_forbidden",
+                            "detail": "Exchanged actor tokens (act != None) cannot mint continuation RootBlocks",
+                        },
+                        {},
+                    )
                 hop0_oidc_detail_c = {
                     "hop0_oidc_bridged": True,
                     "oidc_issuer": verified_oidc.issuer,
@@ -979,6 +1156,7 @@ class AutonomousDomainCAService:
                     {},
                 )
             prior_perms: PermissionLattice = prior_root_rec["permissions"]
+            prior_root_jti = str(prior_root_rec.get("jti") or "")
 
             # 2. Atomic check-and-consume anti-replay & single-successor lock (`[CRITICAL-M9-01]`)
             with self._cont_lock:
@@ -991,7 +1169,10 @@ class AutonomousDomainCAService:
                         },
                         {},
                     )
-                if (ckpt.task_id, ckpt.prior_root_block_hash) in self._superseded_prior_roots:
+                if (ckpt.task_id, ckpt.prior_root_block_hash) in self._superseded_prior_roots or (
+                    prior_root_jti
+                    and (ckpt.task_id, f"jti:{prior_root_jti}") in self._superseded_prior_roots
+                ):
                     return (
                         409,
                         {
@@ -1045,6 +1226,19 @@ class AutonomousDomainCAService:
                 ) as exc:
                     return 400, {"error": "invalid_continuation_request", "detail": str(exc)}, {}
 
+                if hop0_oidc_detail_c and hop0_oidc_detail_c.get("oidc_jti"):
+                    c_oidc_key = (
+                        f"cont:{ckpt.checkpoint_id}:{hop0_oidc_detail_c['oidc_issuer']}:{hop0_oidc_detail_c['oidc_jti']}"
+                    )
+                    if not self._hop0_oidc_replay_cache.check_and_record(c_oidc_key):
+                        return (
+                            409,
+                            {
+                                "error": "oidc_jti_replay_rejected",
+                                "detail": f"Hop-0 OIDC jti already consumed for checkpoint {ckpt.checkpoint_id!r}",
+                            },
+                            {},
+                        )
                 if len(self._consumed_checkpoint_ids) >= self._max_tracked_roots:
                     self._consumed_checkpoint_ids.popitem(last=False)
                 self._consumed_checkpoint_ids[ckpt.checkpoint_id] = time.time()
@@ -1054,10 +1248,17 @@ class AutonomousDomainCAService:
                 self._superseded_prior_roots[(ckpt.task_id, ckpt.prior_root_block_hash)] = (
                     cont_tok.root_block_hash
                 )
+                if prior_root_jti:
+                    if len(self._superseded_prior_roots) >= self._max_tracked_roots:
+                        self._superseded_prior_roots.popitem(last=False)
+                    self._superseded_prior_roots[(ckpt.task_id, f"jti:{prior_root_jti}")] = (
+                        cont_tok.root_block_hash
+                    )
                 if len(self._issued_roots) >= self._max_tracked_roots:
                     self._issued_roots.popitem(last=False)
                 self._issued_roots[cont_tok.root_block_hash] = {
                     "root_block_hash": cont_tok.root_block_hash,
+                    "jti": cont_tok.root.jti,
                     "task_id": cont_tok.task_id,
                     "sub": cont_tok.sub,
                     "delegate_spiffe_id": cont_tok.root.delegate_spiffe_id,

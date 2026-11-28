@@ -20,6 +20,7 @@ import (
 const (
 	DefaultSecretFile         = "/var/run/lct-loopback/secret"
 	DefaultSidecarOutboundURL = "http://127.0.0.1:8081"
+	MaxBodyBytes              = 2 * 1024 * 1024
 )
 
 // LCTContext holds verified lineage identity headers injected by LineageSidecar.
@@ -147,7 +148,8 @@ func NewSidecarClient(secret, outboundURL string) *SidecarClient {
 	}
 }
 
-// HandlerMiddleware protects business routes by enforcing constant-time X-LCT-Loopback-Auth.
+// HandlerMiddleware protects business routes by enforcing constant-time X-LCT-Loopback-Auth
+// and bounding request bodies to MaxBodyBytes (2 MiB).
 func (c *SidecarClient) HandlerMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
@@ -160,6 +162,13 @@ func (c *SidecarClient) HandlerMiddleware(next http.Handler) http.Handler {
 			_, _ = w.Write([]byte(`{"error":"direct_loopback_bypass_blocked"}`))
 			return
 		}
+		if r.ContentLength > MaxBodyBytes {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = w.Write([]byte(`{"error":"payload_too_large"}`))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 		ctx := ContextWithLCT(r.Context(), ExtractContext(r))
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

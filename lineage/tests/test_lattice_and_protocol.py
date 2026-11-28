@@ -175,7 +175,7 @@ class TestLatticeAndProtocol(unittest.TestCase):
             mint_root_token(
                 authority_ca=ca_a,
                 task_id="task/injected",
-                sub="user:alice",
+                sub="user:alice@org-alpha.io",
                 sender_jkt=w_driver.jkt,
                 first_hop_spiffe_id=w_a.spiffe_id,
                 first_hop_jkt=w_a.jkt,
@@ -185,7 +185,7 @@ class TestLatticeAndProtocol(unittest.TestCase):
         tok0 = mint_root_token(
             authority_ca=ca_a,
             task_id="task-m2n-01",
-            sub="user:alice",
+            sub="user:alice@org-alpha.io",
             sender_jkt=w_driver.jkt,
             first_hop_spiffe_id=w_a.spiffe_id,
             first_hop_jkt=w_a.jkt,
@@ -252,15 +252,15 @@ class TestLatticeAndProtocol(unittest.TestCase):
         p = PermissionLattice.create(tools=["ledger"])
 
         t_alice = mint_root_token(
-            ca, "task-1", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p, hop_segment="A1"
+            ca, "task-1", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p, hop_segment="A1"
         ).attenuate(w_a, w_c.spiffe_id, w_c.jkt, p, hop_segment="C")
 
         t_bob_same_task_diff_sub = mint_root_token(
-            ca, "task-1", "user:bob", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p, hop_segment="A2"
+            ca, "task-1", "user:bob@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p, hop_segment="A2"
         ).attenuate(w_a, w_c.spiffe_id, w_c.jkt, p, hop_segment="C")
 
         t_alice_diff_task = mint_root_token(
-            ca, "task-2", "user:alice", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p, hop_segment="A1"
+            ca, "task-2", "user:alice@org-alpha.io", w_drv.jkt, w_a.spiffe_id, w_a.jkt, p, hop_segment="A1"
         ).attenuate(w_a, w_c.spiffe_id, w_c.jkt, p, hop_segment="C")
 
         with self.assertRaises(TokenError):

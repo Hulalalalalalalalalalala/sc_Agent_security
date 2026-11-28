@@ -16,8 +16,8 @@ from lineage.common.crypto import (
     jws_sign_compact,
 )
 
-_TRUST_DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?$")
-_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TRUST_DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?\Z")
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 
 
 class IdentityError(Exception):
@@ -26,7 +26,7 @@ class IdentityError(Exception):
 
 @dataclass(frozen=True)
 class SpiffeId:
-    """Validated RFC 8732 SPIFFE ID (`spiffe://<trust-domain>/<path>`)."""
+    """Validated SPIFFE ID (CNCF SPIFFE ID Specification, `spiffe://<trust-domain>/<path>`)."""
 
     trust_domain: str
     path: str
@@ -35,6 +35,10 @@ class SpiffeId:
     def parse(cls, uri: str) -> "SpiffeId":
         if not isinstance(uri, str) or not uri.startswith("spiffe://"):
             raise IdentityError(f"SPIFFE ID must start with 'spiffe://': {uri!r}")
+        if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in uri):
+            raise IdentityError(
+                f"SPIFFE ID must not contain whitespace or control/non-ASCII characters: {uri!r}"
+            )
         parsed = urlparse(uri)
         if parsed.scheme != "spiffe" or parsed.params or parsed.query or parsed.fragment:
             raise IdentityError(f"SPIFFE ID must not contain query/fragment: {uri!r}")
@@ -82,9 +86,13 @@ class WorkloadIdentity:
     )
 
     def __repr__(self) -> str:
+        with self._lock:
+            alg = self.keypair.alg
+            jkt = self.keypair.jkt
+            gen = self.renewal_generation
         return (
             f"WorkloadIdentity(spiffe_id={self.spiffe_id!r}, "
-            f"alg={self.keypair.alg!r}, jkt={self.jkt!r}, gen={self.renewal_generation})"
+            f"alg={alg!r}, jkt={jkt!r}, gen={gen})"
         )
 
     @property
@@ -99,6 +107,17 @@ class WorkloadIdentity:
     def public_jwk(self) -> Dict[str, Any]:
         with self._lock:
             return self.keypair.public_jwk(include_kid=True)
+
+    def snapshot(self) -> Tuple[KeyPair, str, Dict[str, Any], str]:
+        """Return an atomic `(keypair, workload_svid, public_jwk, jkt)` tuple under `_lock`.
+
+        Prevents torn reads when a background `WorkloadIdentityRenewer` rotates SVID/keypair
+        concurrently with outbound token attenuation or PoP signing.
+        """
+        with self._lock:
+            kp = self.keypair
+            svid = self.workload_svid
+            return kp, svid, kp.public_jwk(include_kid=True), kp.jkt
 
     def update_svid(
         self,

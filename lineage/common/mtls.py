@@ -24,7 +24,7 @@ import tempfile
 import threading
 from dataclasses import dataclass, field
 import hashlib
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 from cryptography import x509
@@ -319,7 +319,7 @@ class X509DomainAuthority:
                 x509.KeyUsage(
                     digital_signature=True,
                     content_commitment=False,
-                    key_encipherment=True,
+                    key_encipherment=(not isinstance(pub_key, ec.EllipticCurvePublicKey)),
                     data_encipherment=False,
                     key_agreement=True,
                     key_cert_sign=False,
@@ -361,6 +361,9 @@ class X509FederationTrustStore:
         self._domain_roots: Dict[str, x509.Certificate] = {}
         self._domain_pems: Dict[str, str] = {}
         self._domain_dns_subtrees: Dict[str, Tuple[str, ...]] = {}
+        self._domain_ip_subtrees: Dict[
+            str, Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]
+        ] = {}
         self._version: int = 0
         self._server_verify_ctx_cache: Dict[Tuple[str, bool, Optional[str], int], ssl.SSLContext] = {}
 
@@ -419,10 +422,28 @@ class X509FederationTrustStore:
             for d in permitted
             if isinstance(d, x509.DNSName)
         ]
-        if not dns_subtrees or any(d in ("", ".") for d in dns_subtrees):
+        if not dns_subtrees or any(d in ("", ".") or "*" in d for d in dns_subtrees):
             raise MTLSError(
                 f"Federated X.509 Root CA for {norm_td!r} has missing or wildcard DNS NameConstraints"
             )
+        for d_sub in dns_subtrees:
+            if d_sub == "localhost":
+                continue
+            clean_dns = d_sub.strip(".")
+            if "." not in clean_dns or clean_dns in ("svc.cluster.local", "cluster.local"):
+                raise MTLSError(
+                    f"Federated X.509 Root CA for {norm_td!r} asserts overly broad DNS NameConstraint {d_sub!r}"
+                )
+
+        ip_subtrees: List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]] = []
+        for ip_entry in permitted:
+            if isinstance(ip_entry, x509.IPAddress):
+                net = ipaddress.ip_network(ip_entry.value, strict=False)
+                if net.prefixlen == 0:
+                    raise MTLSError(
+                        f"Federated X.509 Root CA for {norm_td!r} asserts forbidden wildcard IP NameConstraint {net!s}"
+                    )
+                ip_subtrees.append(net)
 
         spiffe_uris = _extract_spiffe_uris_from_cert(cert)
         expected_ca_uri = f"spiffe://{norm_td}/authority/x509-ca"
@@ -438,20 +459,47 @@ class X509FederationTrustStore:
 
         norm_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
         with self._lock:
-            # Ensure no non-localhost DNS subtree collides with an already-registered peer domain
+            # Ensure no non-localhost DNS subtree hierarchically overlaps with any peer domain
             for other_td, other_dns in self._domain_dns_subtrees.items():
                 if other_td == norm_td:
                     continue
-                overlap = (set(dns_subtrees) & set(other_dns)) - {"localhost"}
-                if overlap:
-                    raise MTLSError(
-                        f"Cross-domain DNS NameConstraints collision between {norm_td!r} "
-                        f"and {other_td!r}: {sorted(overlap)!r}"
-                    )
+                for d_a in dns_subtrees:
+                    if d_a == "localhost":
+                        continue
+                    base_a = d_a.strip(".")
+                    for d_b in other_dns:
+                        if d_b == "localhost":
+                            continue
+                        base_b = d_b.strip(".")
+                        if (
+                            base_a == base_b
+                            or base_a.endswith(f".{base_b}")
+                            or base_b.endswith(f".{base_a}")
+                        ):
+                            raise MTLSError(
+                                f"Cross-domain DNS NameConstraints collision between {norm_td!r} "
+                                f"({d_a!r}) and {other_td!r} ({d_b!r})"
+                            )
+            # Ensure no non-loopback IP subtree overlaps with any peer domain
+            for other_td, other_ips in self._domain_ip_subtrees.items():
+                if other_td == norm_td:
+                    continue
+                for net_a in ip_subtrees:
+                    if net_a.is_loopback:
+                        continue
+                    for net_b in other_ips:
+                        if net_b.is_loopback:
+                            continue
+                        if net_a.version == net_b.version and net_a.overlaps(net_b):
+                            raise MTLSError(
+                                f"Cross-domain IP NameConstraints collision between {norm_td!r} "
+                                f"({net_a!s}) and {other_td!r} ({net_b!s})"
+                            )
             changed = self._domain_pems.get(norm_td) != norm_pem
             self._domain_roots[norm_td] = cert
             self._domain_pems[norm_td] = norm_pem
             self._domain_dns_subtrees[norm_td] = tuple(dns_subtrees)
+            self._domain_ip_subtrees[norm_td] = tuple(ip_subtrees)
             if changed:
                 self._version += 1
                 self._server_verify_ctx_cache.clear()
@@ -486,6 +534,7 @@ class X509FederationTrustStore:
                 self._domain_pems.pop(norm_td, None)
                 removed = True
             self._domain_dns_subtrees.pop(norm_td, None)
+            self._domain_ip_subtrees.pop(norm_td, None)
             if removed:
                 self._version += 1
                 self._server_verify_ctx_cache.clear()
@@ -561,6 +610,10 @@ class X509FederationTrustStore:
                         continue
                     if _dns_matches_permitted_subtree(h, sub):
                         matches.add(td)
+            if len(matches) > 1:
+                raise MTLSError(
+                    f"Ambiguous hostname {h!r} matches multiple trust domains: {sorted(matches)!r}"
+                )
             if len(matches) == 1:
                 return next(iter(matches))
             # Check standard K8s namespace convention `<svc>.<ns>.svc(.cluster.local)`

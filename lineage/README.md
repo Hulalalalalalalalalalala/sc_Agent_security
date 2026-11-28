@@ -88,7 +88,7 @@ bash lineage/scripts/multihost.sh e2e
 bash lineage/scripts/multihost.sh compare
 ```
 
-By default, `alpha` deploys a real **`quay.io/keycloak/keycloak:26.5.2`** OIDC / RFC 8693 Token Exchange container (`--sts-engine auto|keycloak|lightweight|none`, `--delegation-mode dual`), bridging Hop-0 human OIDC logins (`RS256` `user_oidc_token`) into LCT `RootBlock` `B_0` while allowing side-by-side empirical comparison of **`oauth_centralized`**, **`oauth_federated`**, and **`lct`** on the exact same 4-cluster deployment (`multihost.sh compare`).
+By default, `deploy` enforces zero-downgrade **`--delegation-mode lct`** (`LCT_ENABLE_FAULT_INJECTION=false`) and deploys a real **`quay.io/keycloak/keycloak:26.5.2`** OIDC / RFC 8693 Token Exchange container on `alpha` (`--sts-engine auto|keycloak|lightweight|none`), bridging Hop-0 human OIDC logins (`RS256` `user_oidc_token`) into LCT `RootBlock` `B_0`. Pass `--delegation-mode dual --enable-fault-injection` when running side-by-side empirical comparison of **`oauth_centralized`**, **`oauth_federated`**, and **`lct`** (`multihost.sh compare`) or chaos fault-injection E2E suites.
 
 See [`multihost/MULTIHOST_GUIDE.md`](./multihost/MULTIHOST_GUIDE.md) for Windows `-Profile Any` firewall setup, WSL2 multi-NIC `--advertise-ip` & daemon lifecycle, live role migration, OAuth 2.0 vs. LCT protocol comparison, fault injection, and troubleshooting.
 

@@ -78,6 +78,9 @@ class A2AInvocationContext:
     decision: str
     configuration: Dict[str, Any]
     cancel_event: threading.Event
+    root_block_hash: str = ""
+    co_authorized_principals: Tuple[str, ...] = ()
+    idempotency_key: str = ""
 
 
 ArtifactEmitter = Callable[[Artifact], None]
@@ -210,6 +213,10 @@ class A2AServerEngine:
         lct_sub = str(req.header("X-LCT-Sub") or "").strip()
         lct_path = str(req.header("X-LCT-Lineage-Path") or "").strip()
         lct_decision = str(req.header("X-LCT-Decision") or "ALLOW").strip()
+        lct_root_hash = str(req.header("X-LCT-Root-Block-Hash") or "").strip()
+        raw_co = str(req.header("X-LCT-Co-Authorized-Principals") or "").strip()
+        lct_co_principals = tuple(s.strip() for s in raw_co.split(",") if s.strip())
+        lct_idem = str(req.header("X-LCT-Idempotency-Key") or "").strip()
 
         if not lct_task_id or not lct_sub:
             return (
@@ -263,6 +270,9 @@ class A2AServerEngine:
                     decision=lct_decision,
                     configuration=config,
                     cancel_event=cancel_ev,
+                    root_block_hash=lct_root_hash,
+                    co_authorized_principals=lct_co_principals,
+                    idempotency_key=lct_idem,
                 )
 
                 def _emit_art(art: Artifact) -> None:
@@ -407,6 +417,9 @@ class A2AServerEngine:
                         decision=lct_decision,
                         configuration=config,
                         cancel_event=cancel_ev,
+                        root_block_hash=lct_root_hash,
+                        co_authorized_principals=lct_co_principals,
+                        idempotency_key=lct_idem,
                     )
 
                     def _emit_art_stream(art: Artifact) -> None:

@@ -211,7 +211,26 @@ class Milestone6MultiHostTests(unittest.TestCase):
                             e["name"]: e.get("value")
                             for e in pod_spec["containers"][0].get("env", [])
                         }
-                        self.assertEqual(app_env_names.get("LCT_ENABLE_FAULT_INJECTION"), "true")
+                        self.assertIsNone(app_env_names.get("LCT_ENABLE_FAULT_INJECTION"))
+
+            # Verify explicit `enable_fault_injection=True` turns on fault-injection env
+            docs_fi = list(
+                yaml.safe_load_all(
+                    render_role_k8s_manifests(role, enable_fault_injection=True)
+                )
+            )
+            for doc in docs_fi:
+                if doc["kind"] == "Deployment" and doc["metadata"]["name"] in (
+                    "orchestrator-alpha",
+                    "hotel-specialist-primary",
+                    "hotel-specialist-backup",
+                    "settlement-converger",
+                ):
+                    app_env_fi = {
+                        e["name"]: e.get("value")
+                        for e in doc["spec"]["template"]["spec"]["containers"][0].get("env", [])
+                    }
+                    self.assertEqual(app_env_fi.get("LCT_ENABLE_FAULT_INJECTION"), "true")
 
     # -------------------------------------------------------------------------
     # 2. CoreDNS Sanitization (`host.docker.internal` Preserved) & IPv4 Validation

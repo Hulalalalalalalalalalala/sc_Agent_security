@@ -30,6 +30,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 
 from lineage.common.crypto import (
@@ -38,6 +39,7 @@ from lineage.common.crypto import (
     compute_jwk_thumbprint,
     jws_verify_compact,
     require_finite_timestamp,
+    sha256_canonical_b64url,
 )
 from lineage.identity.spiffe import IdentityError, SpiffeId
 from lineage.identity.trust_bundle import TrustBundleResolver
@@ -134,7 +136,7 @@ class RiskClassifier:
         else:
             args = arguments or {}
             if isinstance(args, Mapping):
-                for amt_key in ("amount", "max_amount"):
+                for amt_key in ("amount", "max_amount", "price", "total", "unit_price_usd"):
                     if amt_key in args:
                         amt = args[amt_key]
                         if isinstance(amt, bool) or not isinstance(amt, (int, float)):
@@ -155,15 +157,24 @@ class RiskClassifier:
         return RiskTier.LOW_RISK
 
 
+def _immutable_block_quota_id(block: Union[RootBlock, AttenuationBlock]) -> str:
+    """Compute signature-independent quota key over immutable `block.core_claims()`."""
+    return sha256_canonical_b64url(block.core_claims())
+
+
+def _leaf_immutable_quota_id(token: LineageToken) -> str:
+    return _immutable_block_quota_id(token.hops[-1] if token.hops else token.root)
+
+
 def _chain_block_quotas(token: LineageToken) -> List[Tuple[str, int]]:
-    """Extract ordered `(block_hash, max_calls)` across every block `[B_0, B_1, ..., B_k]`."""
+    """Extract ordered `(immutable_block_id, max_calls)` across every block `[B_0, B_1, ..., B_k]`."""
     seen: Set[str] = set()
     quotas: List[Tuple[str, int]] = []
-    r_hash = token.root.block_hash()
+    r_hash = _immutable_block_quota_id(token.root)
     seen.add(r_hash)
     quotas.append((r_hash, token.root.permissions.max_calls))
     for hop in token.hops:
-        h_hash = hop.block_hash()
+        h_hash = _immutable_block_quota_id(hop)
         if h_hash not in seen:
             seen.add(h_hash)
             quotas.append((h_hash, hop.permissions.max_calls))
@@ -309,7 +320,9 @@ class LeafVerifier:
         dpop_verifier: Optional[DPoPVerifier] = None,
         risk_classifier: Optional[RiskClassifier] = None,
         fail_closed_on_high_risk: bool = True,
+        require_revocation_replica: bool = False,
         clock_skew_seconds: float = 5.0,
+        max_replica_staleness_seconds: float = 300.0,
     ) -> None:
         self.self_spiffe_id = self_spiffe_id
         self.self_jkt = self_jkt
@@ -328,8 +341,94 @@ class LeafVerifier:
         )
         self.risk_classifier = risk_classifier or RiskClassifier()
         self.fail_closed_on_high_risk = fail_closed_on_high_risk
+        self.require_revocation_replica = bool(require_revocation_replica)
         self.clock_skew = float(clock_skew_seconds)
+        self.max_replica_staleness_seconds = float(max_replica_staleness_seconds)
         self._quota = _QuotaTracker()
+
+    def _sync_revocation_post_crypto(
+        self,
+        parsed: Union[LineageToken, CoAuthorizedToken, MultiParentToken],
+        risk_tier: RiskTier,
+    ) -> Tuple[Optional[int], Optional[Tuple[str, str]]]:
+        """Execute Algorithm-1 post-signature revocation anchoring & staleness enforcement.
+
+        Returns `(anchored_version, optional_503_error_tuple)`.
+        """
+        if self.mode == VerificationMode.LEAF_ONLY:
+            return None, None
+
+        req_domains: Set[str] = set()
+        if isinstance(parsed, LineageToken):
+            req_domains.add(parsed.root.issuer_trust_domain)
+            for vs in parsed.visited_subjects:
+                try:
+                    req_domains.add(SpiffeId.parse(vs).trust_domain)
+                except IdentityError:
+                    pass
+        else:
+            for ch in parsed.parent_chains:
+                req_domains.add(ch.root.issuer_trust_domain)
+                for vs in ch.visited_subjects:
+                    try:
+                        req_domains.add(SpiffeId.parse(vs).trust_domain)
+                    except IdentityError:
+                        pass
+
+        if self.mode == VerificationMode.ADAPTIVE_RISK_ANCHORED and risk_tier == RiskTier.HIGH_RISK:
+            if self.revocation_replica is None:
+                if self.fail_closed_on_high_risk and self.require_revocation_replica:
+                    return (
+                        None,
+                        (
+                            "REVOCATION_ANCHOR_UNAVAILABLE",
+                            "Fail-closed on HIGH_RISK action: revocation_replica is None",
+                        ),
+                    )
+                return None, None
+            try:
+                try:
+                    anchored_ver = self.revocation_replica.sync_now(
+                        wait_ms=0,
+                        required_trust_domains=sorted(req_domains),
+                    )
+                except TypeError:
+                    anchored_ver = self.revocation_replica.sync_now()
+                return anchored_ver, None
+            except RevocationError as exc:
+                if self.fail_closed_on_high_risk:
+                    return (
+                        None,
+                        (
+                            "REVOCATION_ANCHOR_UNAVAILABLE",
+                            f"Fail-closed on HIGH_RISK action: {exc}",
+                        ),
+                    )
+                return None, None
+
+        if (
+            self.revocation_replica is not None
+            and self.max_replica_staleness_seconds > 0.0
+            and hasattr(self.revocation_replica, "staleness_seconds")
+            and self.revocation_replica.staleness_seconds() > self.max_replica_staleness_seconds
+        ):
+            try:
+                try:
+                    self.revocation_replica.sync_now(
+                        wait_ms=0,
+                        required_trust_domains=sorted(req_domains),
+                    )
+                except TypeError:
+                    self.revocation_replica.sync_now()
+            except RevocationError as exc:
+                return (
+                    None,
+                    (
+                        "REVOCATION_REPLICA_STALE",
+                        f"Revocation replica exceeded max_replica_staleness_seconds={self.max_replica_staleness_seconds}s and refresh failed: {exc}",
+                    ),
+                )
+        return None, None
 
     def _verify_root_block_crypto(self, root: RootBlock, ts: float) -> None:
         validate_principal_domain_consistency(root.sub, root.issuer_trust_domain)
@@ -670,55 +769,16 @@ class LeafVerifier:
                     leaf_block_hash=parsed.leaf_block_hash,
                 )
 
-        # --- Adaptive Risk-Anchored Revocation Sync (`[HIGH-M3-01]`) ---
+        # Note: Per Algorithm 1, cryptographic DPoP + Chain Signatures + Principal Sovereignty
+        # are ALWAYS verified BEFORE triggering outbound revocation anchoring (`_sync_revocation_post_crypto`).
         anchored_ver: Optional[int] = None
-        if (
-            self.mode == VerificationMode.ADAPTIVE_RISK_ANCHORED
-            and risk_tier == RiskTier.HIGH_RISK
-            and self.revocation_replica is not None
-        ):
-            req_domains: Set[str] = set()
-            if isinstance(parsed, LineageToken):
-                req_domains.add(parsed.root.issuer_trust_domain)
-                for vs in parsed.visited_subjects:
-                    try:
-                        req_domains.add(SpiffeId.parse(vs).trust_domain)
-                    except IdentityError:
-                        pass
-            else:
-                for ch in parsed.parent_chains:
-                    req_domains.add(ch.root.issuer_trust_domain)
-                    for vs in ch.visited_subjects:
-                        try:
-                            req_domains.add(SpiffeId.parse(vs).trust_domain)
-                        except IdentityError:
-                            pass
-            try:
-                try:
-                    anchored_ver = self.revocation_replica.sync_now(
-                        wait_ms=0,
-                        required_trust_domains=sorted(req_domains),
-                    )
-                except TypeError:
-                    anchored_ver = self.revocation_replica.sync_now()
-            except RevocationError as exc:
-                if self.fail_closed_on_high_risk:
-                    return _finish(
-                        False,
-                        503,
-                        "DENY",
-                        "REVOCATION_ANCHOR_UNAVAILABLE",
-                        f"Fail-closed on HIGH_RISK action: {exc}",
-                        task_id=parsed.task_id,
-                        sub=parsed.sub,
-                    )
 
         # =====================================================================
         # Branch 1: Single-Chain LineageToken
         # =====================================================================
         if isinstance(parsed, LineageToken):
             try:
-                base_meta = {
+                base_meta: Dict[str, Any] = {
                     "anchored_revocation_version": anchored_ver,
                     "task_id": parsed.task_id,
                     "sub": parsed.sub,
@@ -777,7 +837,7 @@ class LeafVerifier:
                     )
             else:
                 try:
-                    self.verify_single_chain_full(parsed, now=ts, check_revocation=True)
+                    self.verify_single_chain_full(parsed, now=ts, check_revocation=False)
                 except TokenExpiredError as exc:
                     return _finish(
                         False,
@@ -796,10 +856,6 @@ class LeafVerifier:
                         str(exc),
                         **base_meta,
                     )
-                except RevocationError as exc:
-                    return _finish(
-                        False, 403, "DENY", "LINEAGE_REVOKED", str(exc), **base_meta
-                    )
 
             clean_owner = str(resource_owner_sub).strip() if resource_owner_sub else ""
             if clean_owner and parsed.sub != clean_owner:
@@ -813,7 +869,6 @@ class LeafVerifier:
                 )
 
             if check_invocation_lattice:
-                # 1. Check parameter/tool/method constraints first
                 ok, reason = parsed.leaf_permissions.check_invocation(
                     method=method,
                     tool=tool,
@@ -828,9 +883,31 @@ class LeafVerifier:
                     )
                     return _finish(False, 403, "DENY", code, reason, **base_meta)
 
-                # 2. Atomically verify and consume quota across ALL blocks [B_0, ..., B_k]
+            anchored_ver, sync_err = self._sync_revocation_post_crypto(parsed, risk_tier)
+            base_meta["anchored_revocation_version"] = anchored_ver
+            if sync_err is not None:
+                return _finish(False, 503, "DENY", sync_err[0], sync_err[1], **base_meta)
+
+            if self.mode != VerificationMode.LEAF_ONLY:
+                rev_ev = self.trie.check_chain(
+                    parsed.lineage_path,
+                    parsed.visited_subjects,
+                    trust_domain=parsed.root.issuer_trust_domain,
+                )
+                if rev_ev is not None:
+                    return _finish(
+                        False,
+                        403,
+                        "DENY",
+                        "LINEAGE_REVOKED",
+                        f"Chain revoked by {rev_ev.kind.value} on {rev_ev.target!r} (v{rev_ev.version})",
+                        **base_meta,
+                    )
+
+            if check_invocation_lattice:
+                # Atomically verify and consume quota across ALL blocks [B_0, ..., B_k]
                 quota_blocks = (
-                    [(parsed.leaf_block_hash, parsed.leaf_permissions.max_calls)]
+                    [(_leaf_immutable_quota_id(parsed), parsed.leaf_permissions.max_calls)]
                     if self.mode == VerificationMode.LEAF_ONLY
                     else _chain_block_quotas(parsed)
                 )
@@ -862,7 +939,7 @@ class LeafVerifier:
                     parsed.requester_chain.leaf_block_hash,
                     parsed.owner_consent_chain.leaf_block_hash,
                 )
-                co_meta = {
+                co_meta: Dict[str, Any] = {
                     "anchored_revocation_version": anchored_ver,
                     "task_id": parsed.task_id,
                     "sub": parsed.requester_sub,
@@ -906,7 +983,7 @@ class LeafVerifier:
 
             co_meta["dpop_jti"] = dpop_jti
 
-            # Both requester_chain AND owner_consent_chain MUST be valid, unexpired, and unrevoked!
+            # 1. Verify cryptographic signatures & expiry on BOTH chains BEFORE revocation sync
             for label, chain in (
                 ("requester_chain", parsed.requester_chain),
                 ("owner_consent_chain", parsed.owner_consent_chain),
@@ -918,22 +995,13 @@ class LeafVerifier:
                         else:
                             self._verify_root_block_crypto(chain.root, ts)
                     else:
-                        self.verify_single_chain_full(chain, now=ts, check_revocation=True)
+                        self.verify_single_chain_full(chain, now=ts, check_revocation=False)
                 except TokenExpiredError as exc:
                     return _finish(
                         False,
                         401,
                         "DENY",
                         "TASK_AUTH_EXPIRED",
-                        f"{label}: {exc}",
-                        **co_meta,
-                    )
-                except RevocationError as exc:
-                    return _finish(
-                        False,
-                        403,
-                        "DENY",
-                        "LINEAGE_REVOKED",
                         f"{label}: {exc}",
                         **co_meta,
                     )
@@ -997,11 +1065,37 @@ class LeafVerifier:
                     )
                     return _finish(False, 403, "DENY", code, reason, **co_meta)
 
+            anchored_ver, sync_err_co = self._sync_revocation_post_crypto(parsed, risk_tier)
+            co_meta["anchored_revocation_version"] = anchored_ver
+            if sync_err_co is not None:
+                return _finish(False, 503, "DENY", sync_err_co[0], sync_err_co[1], **co_meta)
+
+            if self.mode != VerificationMode.LEAF_ONLY:
+                for label, chain in (
+                    ("requester_chain", parsed.requester_chain),
+                    ("owner_consent_chain", parsed.owner_consent_chain),
+                ):
+                    rev_ev_co = self.trie.check_chain(
+                        chain.lineage_path,
+                        chain.visited_subjects,
+                        trust_domain=chain.root.issuer_trust_domain,
+                    )
+                    if rev_ev_co is not None:
+                        return _finish(
+                            False,
+                            403,
+                            "DENY",
+                            "LINEAGE_REVOKED",
+                            f"{label}: Chain revoked by {rev_ev_co.kind.value} on {rev_ev_co.target!r} (v{rev_ev_co.version})",
+                            **co_meta,
+                        )
+
+            if check_invocation_lattice:
                 combined_quota_blocks: List[Tuple[str, int]] = []
                 seen_qb: Set[str] = set()
                 for ch in parsed.parent_chains:
                     ch_qb = (
-                        [(ch.leaf_block_hash, ch.leaf_permissions.max_calls)]
+                        [(_leaf_immutable_quota_id(ch), ch.leaf_permissions.max_calls)]
                         if self.mode == VerificationMode.LEAF_ONLY
                         else _chain_block_quotas(ch)
                     )
@@ -1034,7 +1128,7 @@ class LeafVerifier:
         assert isinstance(parsed, MultiParentToken)
         try:
             mp_hashes = tuple(c.leaf_block_hash for c in parsed.parent_chains)
-            mp_meta = {
+            mp_meta: Dict[str, Any] = {
                 "anchored_revocation_version": anchored_ver,
                 "task_id": parsed.task_id,
                 "sub": parsed.sub,
@@ -1077,10 +1171,7 @@ class LeafVerifier:
 
         mp_meta["dpop_jti"] = dpop_jti
 
-        # 1. Verify full cryptography & monotonicity of EVERY parent chain first.
-        #    Purely expired branches (`TokenExpiredError`) are collected into `expired_chains`
-        #    so surviving unexpired branches degrade smoothly under Fagin's DAG semantics;
-        #    forged signatures, broken links, cycles, or privilege escalations fail the whole envelope!
+        # 1. Verify full cryptography & monotonicity of EVERY parent chain first (BEFORE revocation sync).
         unexpired_chains: List[LineageToken] = []
         expired_chains: List[LineageToken] = []
 
@@ -1105,6 +1196,22 @@ class LeafVerifier:
                     f"Branch {chain.lineage_path}: {exc}",
                     **mp_meta,
                 )
+
+        clean_owner_mp_pre = str(resource_owner_sub).strip() if resource_owner_sub else ""
+        if clean_owner_mp_pre and parsed.sub != clean_owner_mp_pre:
+            return _finish(
+                False,
+                403,
+                "DENY",
+                "CROSS_PRINCIPAL_DENIED",
+                f"Unilateral MultiParentToken principal {parsed.sub!r} is forbidden from accessing resource owned by {clean_owner_mp_pre!r}",
+                **mp_meta,
+            )
+
+        anchored_ver, sync_err_mp = self._sync_revocation_post_crypto(parsed, risk_tier)
+        mp_meta["anchored_revocation_version"] = anchored_ver
+        if sync_err_mp is not None:
+            return _finish(False, 503, "DENY", sync_err_mp[0], sync_err_mp[1], **mp_meta)
 
         # 2. Partition unexpired chains into surviving vs revoked FIRST (before Step 2b
         #    re-anchoring!) so a REVOKED continuation chain can NEVER resurrect an expired
@@ -1265,7 +1372,7 @@ class LeafVerifier:
             candidate_quota_specs = [
                 (
                     p,
-                    [(chain_by_path[p].leaf_block_hash, chain_by_path[p].leaf_permissions.max_calls)]
+                    [(_leaf_immutable_quota_id(chain_by_path[p]), chain_by_path[p].leaf_permissions.max_calls)]
                     if self.mode == VerificationMode.LEAF_ONLY
                     else _chain_block_quotas(chain_by_path[p]),
                 )

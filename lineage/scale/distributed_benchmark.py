@@ -478,6 +478,7 @@ class _ScaleMeshHarness:
                                 tool_name="lock_joint_project",
                                 arguments={"project_code": proj, "amount": 150.0, "target": "cloud-infra-escrow"},
                                 idempotency_key=idem_lk,
+                                request_id=req_id,
                             )
                             return st_lk, {"locked": out_lk}, {}
 
@@ -600,8 +601,7 @@ class _ScaleMeshHarness:
                         sts_origins=[self.sts_urls["org-alpha.io"]],
                         subject_token=user_bearer,
                         target_audience=entry_peer.identity.spiffe_id,
-                        caller_spiffe_id=self.gateway_id.spiffe_id,
-                        caller_workload_svid=self.gateway_id.workload_svid,
+                        caller_identity=self.gateway_id,
                         client_id="lct-gateway",
                     )
                     resp = httpx.post(

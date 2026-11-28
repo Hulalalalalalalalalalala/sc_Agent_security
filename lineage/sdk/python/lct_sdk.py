@@ -220,7 +220,11 @@ class LCTAgentServer:
     def start(self) -> str:
         outer = self
 
+        MAX_BODY_BYTES = 2 * 1024 * 1024
+
         class _Handler(BaseHTTPRequestHandler):
+            timeout = 15.0
+
             def log_message(self, _fmt: str, *_args: object) -> None:
                 return
 
@@ -233,7 +237,8 @@ class LCTAgentServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
-                if self.path == "/healthz":
+                clean_path = self.path.split("?", 1)[0]
+                if clean_path == "/healthz":
                     self._send_json(200, {"status": "ok", "agent": outer.agent_name, "lang": "python"})
                     return
                 self._send_json(404, {"error": "not_found"})
@@ -243,14 +248,36 @@ class LCTAgentServer:
                 if not verify_loopback_secret(provided, outer.loopback_secret):
                     self._send_json(403, {"error": "direct_loopback_bypass_blocked"})
                     return
-                if self.path not in ("/a2a/task", "/a2a", "/"):
+                clean_path = self.path.split("?", 1)[0]
+                if clean_path not in ("/a2a/task", "/a2a", "/"):
                     self._send_json(404, {"error": "route_not_found"})
                     return
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+                if length < 0:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+                if length > MAX_BODY_BYTES:
+                    self._send_json(413, {"error": "payload_too_large", "max_bytes": MAX_BODY_BYTES})
+                    return
                 raw_body = self.rfile.read(length) if length > 0 else b"{}"
-                payload = json.loads(raw_body.decode("utf-8"))
+                try:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    self._send_json(400, {"error": "malformed_json_body", "detail": str(exc)})
+                    return
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"error": "malformed_json_body", "detail": "JSON root must be object"})
+                    return
                 ctx = LCTRequestContext.from_headers(dict(self.headers.items()))
-                code, resp_obj = outer.handler(ctx, payload)
+                try:
+                    code, resp_obj = outer.handler(ctx, payload)
+                except Exception as exc:
+                    self._send_json(500, {"error": "agent_handler_error", "detail": str(exc)})
+                    return
                 self._send_json(code, resp_obj)
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", self.port), _Handler)

@@ -91,11 +91,12 @@ echo "  Dry-Run Mode  : ${DRY_RUN}"
 # Always keep WORK_TREE at REPO_ROOT so `lineage/` top-level Python package directory
 # is preserved in BOTH `workspace` and `lineage-only` scopes (`[HIGH-M5-01]`)!
 WORK_TREE="${REPO_ROOT}"
+cd "${WORK_TREE}"
 GIT_TMP_DIR="${TMP_STAGE}/gitdir"
 git --git-dir="${GIT_TMP_DIR}" --work-tree="${WORK_TREE}" init -q -b "${BRANCH}"
 
 if [ "${SCOPE}" = "workspace" ]; then
-  STAGE_ITEMS=(.gitignore README.md lab lineage)
+  STAGE_ITEMS=(.gitignore .dockerignore README.md lab lineage)
 else
   STAGE_ITEMS=(.gitignore lineage)
 fi
@@ -157,7 +158,7 @@ TOTAL_MB="$(awk "BEGIN { printf \"%.2f\", ${TOTAL_BYTES} / (1024 * 1024) }")"
 # 3. Scan all LCT run & scale evidence artifacts for unredacted wire tokens
 for scan_dir in "${LINEAGE_DIR}/k8s/runs" "${LINEAGE_DIR}/scale"; do
   if [ -d "${scan_dir}" ]; then
-    if grep -rn '"lct1\.\|"lctmp1\.\|"lctm1\.\|"lctco1\.\|"eyJhbG' "${scan_dir}" >/dev/null 2>&1; then
+    if grep -rnE -- '"(lct1|lctmp1|lctm1|lctco1)\.|"eyJhbG' "${scan_dir}" >/dev/null 2>&1; then
       echo "[FATAL] Unredacted LCT/JWS wire token detected in ${scan_dir}!" >&2
       exit 1
     fi

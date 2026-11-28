@@ -396,7 +396,8 @@ export function buildPiCustomTools({
       const reqTools = Array.isArray(params?.tools)
         ? params.tools.map((t) => String(t).trim()).filter(Boolean)
         : [];
-      const ownerOidc = String(consentGrants.get(peerKey) || "").trim();
+      const grantVal = String(consentGrants.get(peerKey) || "").trim();
+      const isOpaqueGrantHandle = grantVal.startsWith("ogrant-");
       const { status, cleanBody, lctDecision } = await timedSidecarCall(
         "request_peer_owner_consent",
         { peer: peerKey, tools: reqTools },
@@ -407,7 +408,8 @@ export function buildPiCustomTools({
             requiredSkill: peerHandshakeSkill(peerKey),
             trustDomain: peerTrustDomain(peerKey),
             tools: reqTools,
-            ownerOidcToken: ownerOidc,
+            ownerGrantHandle: isOpaqueGrantHandle ? grantVal : null,
+            ownerOidcToken: isOpaqueGrantHandle ? null : grantVal,
             handshakeHopSegment: `PiConsent_${peerKey}`,
           })
       );
@@ -712,6 +714,7 @@ export async function runPiTask({
   if (op === "inspect_inbox") {
     const { status, body } = await sidecar.postProxy({
       action: "inspect_inbox",
+      request_id: lctCtx.request_id,
       task_id: String(payload.inspect_task_id || lctCtx.task_id),
       sub: lctCtx.sub,
       caller_task_id: lctCtx.task_id,
@@ -736,8 +739,16 @@ export async function runPiTask({
   }
 
   const llmCfg = resolveLlmConfig(llmOverrides);
-  const maxTurns = Math.min(Math.max(Number(payload?.max_turns || 8), 1), 16);
-  const timeoutMs = Math.min(Math.max(Number(payload?.timeout_ms || 75000), 5000), 150000);
+  const rawMaxTurns = Number(payload?.max_turns ?? 8);
+  const maxTurns = Math.min(
+    Math.max(Number.isFinite(rawMaxTurns) ? Math.trunc(rawMaxTurns) : 8, 1),
+    16
+  );
+  const rawTimeoutMs = Number(payload?.timeout_ms ?? 75000);
+  const timeoutMs = Math.min(
+    Math.max(Number.isFinite(rawTimeoutMs) ? rawTimeoutMs : 75000, 5000),
+    150000
+  );
   const faultInjectionEnabled =
     String(process.env.LCT_ENABLE_FAULT_INJECTION || "false").toLowerCase() === "true";
   const simulateUntrustedLogInjection =
@@ -747,12 +758,20 @@ export async function runPiTask({
   const simulateRawExportAuditProbe =
     faultInjectionEnabled && Boolean(payload?.simulate_raw_export_audit_probe);
 
-  // Store pre-authorized owner OIDC proofs strictly in per-request memory (NEVER visible to LLM!)
+  // Store Sidecar-issued opaque OIDC grant handles (`ogrant-...`) in per-request memory
+  // (NEVER visible to LLM, and zero raw OIDC JWTs cross loopback when behind LineageSidecar!)
   const consentGrants = new Map();
   if (payload?.consent_grants && typeof payload.consent_grants === "object") {
     for (const [peerName, rawJwt] of Object.entries(payload.consent_grants)) {
       if (typeof rawJwt === "string" && rawJwt.trim()) {
         consentGrants.set(String(peerName).trim().toLowerCase(), rawJwt.trim());
+      }
+    }
+  }
+  if (payload?.consent_grant_handles && typeof payload.consent_grant_handles === "object") {
+    for (const [peerName, hdl] of Object.entries(payload.consent_grant_handles)) {
+      if (typeof hdl === "string" && hdl.trim()) {
+        consentGrants.set(String(peerName).trim().toLowerCase(), hdl.trim());
       }
     }
   }
@@ -1040,8 +1059,11 @@ export async function startPiAgentServer({
   const sidecar = new LCTSidecarClient(secret, sidecarUrl);
   const bootLlm = resolveLlmConfig(llmOverrides);
 
-  const sendJson = (res, code, obj) => {
-    const safeObj = redactSecrets(obj, bootLlm.apiKey);
+  const sendJson = (res, code, obj, extraApiKey = "") => {
+    let safeObj = redactSecrets(obj, bootLlm.apiKey);
+    if (extraApiKey && extraApiKey !== bootLlm.apiKey) {
+      safeObj = redactSecrets(safeObj, extraApiKey);
+    }
     const raw = Buffer.from(JSON.stringify(safeObj), "utf8");
     res.writeHead(code, {
       "Content-Type": "application/json",
@@ -1092,9 +1114,24 @@ export async function startPiAgentServer({
     });
     req.on("end", async () => {
       if (bodyTooLarge) return;
+      const reqLlmCfg = resolveLlmConfig(llmOverrides);
+      let parsed;
       try {
         const rawTxt = Buffer.concat(chunks).toString("utf8") || "{}";
-        const parsed = JSON.parse(rawTxt);
+        parsed = JSON.parse(rawTxt);
+      } catch (err) {
+        sendJson(
+          res,
+          400,
+          {
+            error: "malformed_json_body",
+            detail: redactSecrets(String(err?.message || err), reqLlmCfg.apiKey),
+          },
+          reqLlmCfg.apiKey
+        );
+        return;
+      }
+      try {
         const lctCtx = extractLCTContext(req.headers);
         const { status, response } = await runPiTask({
           lctCtx,
@@ -1103,12 +1140,17 @@ export async function startPiAgentServer({
           llmOverrides,
           streamFnOverride,
         });
-        sendJson(res, status, response);
+        sendJson(res, status, response, reqLlmCfg.apiKey);
       } catch (err) {
-        sendJson(res, 500, {
-          error: "pi_agent_internal_error",
-          detail: redactSecrets(String(err?.message || err), bootLlm.apiKey),
-        });
+        sendJson(
+          res,
+          500,
+          {
+            error: "pi_agent_internal_error",
+            detail: redactSecrets(String(err?.message || err), reqLlmCfg.apiKey),
+          },
+          reqLlmCfg.apiKey
+        );
       }
     });
   });

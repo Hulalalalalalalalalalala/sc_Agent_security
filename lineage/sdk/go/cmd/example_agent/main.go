@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"lctsdk/lctsdk"
 )
@@ -54,6 +56,11 @@ func main() {
 		lctCtx, _ := lctsdk.FromContext(r.Context())
 		var reqBody taskPayload
 		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "payload_too_large"})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 			return
 		}
@@ -111,5 +118,13 @@ func main() {
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	fmt.Printf("[go-lct-agent] Listening strictly on http://%s\n", addr)
-	log.Fatal(http.ListenAndServe(addr, client.HandlerMiddleware(mux)))
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           client.HandlerMiddleware(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
 }

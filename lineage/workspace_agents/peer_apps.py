@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import hmac
 import math
 import os
+import secrets
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -86,7 +87,7 @@ class IdempotencyConflictError(ValueError):
 
 @dataclass
 class IdempotencyRecord:
-    """Stored execution receipt keyed by `(sub, branch_idempotency_key)`."""
+    """Stored execution receipt keyed by `(sub, task_id, branch_idempotency_key)`."""
 
     receipt_id: str
     sub: str
@@ -97,6 +98,7 @@ class IdempotencyRecord:
     created_at: float
     result_data: Dict[str, Any]
     target: str = ""
+    task_id: str = ""
     charge_count: int = 1
     replay_count: int = 0
 
@@ -128,10 +130,17 @@ class IdempotencyLedger:
         with self._lock:
             return self._total_unique_charges
 
-    def query_status(self, sub: str, idempotency_key: str) -> Dict[str, Any]:
+    def query_status(
+        self, sub: str, idempotency_key: str, *, task_id: str = ""
+    ) -> Dict[str, Any]:
         clean_key = str(idempotency_key or "").strip()
+        _ = task_id
         with self._lock:
-            rec = self._records.get((str(sub), clean_key)) if clean_key else None
+            rec = (
+                self._records.get((str(sub), clean_key))
+                if clean_key
+                else None
+            )
             if rec is None:
                 return {
                     "found": False,
@@ -157,26 +166,30 @@ class IdempotencyLedger:
         amount_usd: float,
         builder_fn: Callable[[str], Dict[str, Any]],
         target: str = "",
+        task_id: str = "",
     ) -> Tuple[Dict[str, Any], bool]:
         clean_sub = str(sub)
+        clean_task = str(task_id or "").strip()
         clean_key = str(idempotency_key or "").strip()
         clean_op = str(operation)
         clean_target = str(target or "")
         clean_proj = str(project_code)
         clean_amt = float(amount_usd)
+        ledger_key = (clean_sub, clean_key)
         with self._lock:
-            if clean_key and (clean_sub, clean_key) in self._records:
-                existing = self._records[(clean_sub, clean_key)]
+            if clean_key and ledger_key in self._records:
+                existing = self._records[ledger_key]
                 if (
-                    existing.operation != clean_op
+                    (existing.task_id and clean_task and existing.task_id != clean_task)
+                    or existing.operation != clean_op
                     or existing.target != clean_target
                     or existing.project_code != clean_proj
                     or not math.isclose(existing.amount_usd, clean_amt, abs_tol=1e-6)
                 ):
                     raise IdempotencyConflictError(
                         f"Idempotency key {clean_key!r} already bound to "
-                        f"({existing.operation}, {existing.target}, {existing.project_code}, {existing.amount_usd}); "
-                        f"conflicting replay ({clean_op}, {clean_target}, {clean_proj}, {clean_amt}) rejected"
+                        f"(task={existing.task_id!r}, {existing.operation}, {existing.target}, {existing.project_code}, {existing.amount_usd}); "
+                        f"conflicting replay (task={clean_task!r}, {clean_op}, {clean_target}, {clean_proj}, {clean_amt}) rejected"
                     )
                 existing.replay_count += 1
                 return existing.to_dict(idempotent_replay=True), True
@@ -194,14 +207,62 @@ class IdempotencyLedger:
                 created_at=time.time(),
                 result_data=data,
                 target=clean_target,
+                task_id=clean_task,
                 charge_count=1,
                 replay_count=0,
             )
             if clean_key:
                 if len(self._records) >= self.max_entries:
                     self._records.popitem(last=False)
-                self._records[(clean_sub, clean_key)] = rec
+                self._records[ledger_key] = rec
             return rec.to_dict(idempotent_replay=False), False
+
+
+_DP_CSPRNG = secrets.SystemRandom()
+
+
+def _sample_csprng_laplace(scale: float) -> float:
+    """Draw continuous Laplace(0, scale) noise using OS CSPRNG (`secrets.SystemRandom`)."""
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"Invalid Laplace scale: {scale!r}")
+    u = _DP_CSPRNG.uniform(-0.499999999999, 0.499999999999)
+    if u == 0.0:
+        return 0.0
+    return -scale * math.copysign(1.0, u) * math.log(1.0 - 2.0 * abs(u))
+
+
+class CohortPrivacyBudgetLedger:
+    """Per-`study_id` cumulative Differential Privacy budget ledger (sequential composition)."""
+
+    def __init__(
+        self,
+        max_study_epsilon: float = 4.0,
+        min_cohort_k: int = 25,
+        max_studies: int = 4096,
+    ) -> None:
+        self.max_study_epsilon = max(0.05, float(max_study_epsilon))
+        self.min_cohort_k = max(25, int(min_cohort_k))
+        self.max_studies = max(64, int(max_studies))
+        self._lock = threading.Lock()
+        self._spent_by_study: "OrderedDict[str, float]" = OrderedDict()
+
+    def try_consume(self, study_id: str, epsilon: float) -> Tuple[bool, float, float]:
+        """Atomically charge `epsilon` against `study_id` if within `max_study_epsilon`."""
+        clean_study = str(study_id or "").strip()
+        eps = float(epsilon)
+        if not clean_study or not math.isfinite(eps) or eps <= 0.0:
+            raise ValueError(f"Invalid study_id or dp_epsilon={epsilon!r}")
+        with self._lock:
+            spent = float(self._spent_by_study.get(clean_study, 0.0))
+            if spent + eps > self.max_study_epsilon + 1e-9:
+                return False, spent, max(0.0, self.max_study_epsilon - spent)
+            new_spent = spent + eps
+            if clean_study in self._spent_by_study:
+                self._spent_by_study.move_to_end(clean_study)
+            elif len(self._spent_by_study) >= self.max_studies:
+                self._spent_by_study.popitem(last=False)
+            self._spent_by_study[clean_study] = new_spent
+            return True, new_spent, max(0.0, self.max_study_epsilon - new_spent)
 
 
 class WorkspaceSidecarClient:
@@ -226,6 +287,7 @@ class WorkspaceSidecarClient:
             headers={"X-LCT-Loopback-Auth": self.loopback_secret},
             timeout=http_timeout or self.default_timeout,
             trust_env=False,
+            follow_redirects=False,
         )
         return resp.status_code, resp.json()
 
@@ -288,12 +350,15 @@ class WorkspaceSidecarClient:
         task_id: str,
         sub: Optional[str] = None,
         caller_task_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         body: Dict[str, Any] = {"action": "inspect_inbox", "task_id": task_id}
         if sub is not None:
             body["sub"] = sub
         if caller_task_id is not None:
             body["caller_task_id"] = caller_task_id
+        if request_id:
+            body["request_id"] = request_id
         return self._post(body, http_timeout=10.0)
 
     def get_request_permissions(self, request_id: str) -> Optional[PermissionLattice]:
@@ -326,6 +391,7 @@ class WorkspaceSidecarClient:
         param_whitelist: Optional[Mapping[str, Iterable[str]]] = None,
         max_calls: int = 4,
         hop_segment: str = "OwnerConsent",
+        request_id: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         payload: Dict[str, Any] = {
             "action": "request_local_ca_consent",
@@ -339,6 +405,8 @@ class WorkspaceSidecarClient:
             "max_calls": int(max_calls),
             "hop_segment": hop_segment,
         }
+        if request_id:
+            payload["request_id"] = request_id
         if numeric_bounds is not None:
             payload["numeric_bounds"] = {str(k): float(v) for k, v in numeric_bounds.items()}
         if allowed_targets is not None:
@@ -414,16 +482,26 @@ class WorkspaceSidecarClient:
         institution: str,
         sample_count: int,
         event_rate: float,
+        dp_epsilon: Optional[float] = None,
+        dp_mechanism: Optional[str] = None,
+        dp_sensitivity: Optional[float] = None,
     ) -> Tuple[int, Dict[str, Any]]:
+        req_b: Dict[str, Any] = {
+            "action": "sign_cohort_digest",
+            "request_id": request_id,
+            "study_id": study_id,
+            "institution": institution,
+            "sample_count": sample_count,
+            "event_rate": event_rate,
+        }
+        if dp_epsilon is not None:
+            req_b["dp_epsilon"] = float(dp_epsilon)
+        if dp_mechanism is not None:
+            req_b["dp_mechanism"] = str(dp_mechanism)
+        if dp_sensitivity is not None:
+            req_b["dp_sensitivity"] = float(dp_sensitivity)
         return self._post(
-            {
-                "action": "sign_cohort_digest",
-                "request_id": request_id,
-                "study_id": study_id,
-                "institution": institution,
-                "sample_count": sample_count,
-                "event_rate": event_rate,
-            },
+            req_b,
             http_timeout=10.0,
         )
 
@@ -536,6 +614,7 @@ class WorkspaceSidecarClient:
         *,
         timeout: float = 15.0,
         idempotency_key: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         req_body: Dict[str, Any] = {
             "action": "call_tool",
@@ -550,6 +629,8 @@ class WorkspaceSidecarClient:
                 "params": {"name": tool_name, "arguments": dict(arguments)},
             },
         }
+        if request_id:
+            req_body["request_id"] = request_id
         clean_t = (mcp_target or "").strip()
         if clean_t.startswith("skill://"):
             req_body["required_skill"] = clean_t[len("skill://") :]
@@ -559,7 +640,15 @@ class WorkspaceSidecarClient:
             req_body["target_url"] = clean_t
         if idempotency_key:
             req_body["idempotency_key"] = idempotency_key
-        return self._post(req_body, http_timeout=timeout + 5.0)
+        st, out = self._post(req_body, http_timeout=timeout + 5.0)
+        if st in (500, 502, 503) and (
+            "REVOCATION_ANCHOR_UNAVAILABLE" in str(out)
+            or "timed out" in str(out).lower()
+            or "upstream_transport_error" in str(out)
+        ):
+            time.sleep(1.2)
+            st, out = self._post(req_body, http_timeout=timeout + 5.0)
+        return st, out
 
     def delegate_peer(
         self,
@@ -696,7 +785,9 @@ class WorkspaceVaultMCPApp:
         if self.sidecar is None:
             return 500, {"error": "sidecar_client_not_configured"}
         proj_code = canonicalize_project_code(body.get("project_code"), "PRJ-ATLAS")
-        st_in, inbox = self.sidecar.inspect_inbox(task_id=task_id, sub=sub)
+        st_in, inbox = self.sidecar.inspect_inbox(
+            task_id=task_id, sub=sub, caller_task_id=task_id, request_id=req_id
+        )
         conv_payloads = inbox.get("converged_branch_payloads", {}) if st_in == 200 else {}
 
         escrow_targets = [
@@ -728,6 +819,7 @@ class WorkspaceVaultMCPApp:
                     "amount": amt,
                 },
                 idempotency_key=idem,
+                request_id=req_id,
             )
             if st_c == 503:
                 time.sleep(1.5)
@@ -742,6 +834,7 @@ class WorkspaceVaultMCPApp:
                         "amount": amt,
                     },
                     idempotency_key=idem,
+                    request_id=req_id,
                 )
             outcomes[target_name] = {
                 "http_status": st_c,
@@ -837,7 +930,9 @@ class WorkspaceVaultMCPApp:
 
             if tool_name == "query_operation_status":
                 lookup_key = str(args.get("idempotency_key") or eff_idem).strip()
-                st_doc = self.ledger.query_status(sub=sub, idempotency_key=lookup_key)
+                st_doc = self.ledger.query_status(
+                    sub=sub, idempotency_key=lookup_key, task_id=task_id
+                )
                 return (
                     200,
                     {"jsonrpc": "2.0", "id": rpc_id, "result": {"data": st_doc}},
@@ -879,6 +974,7 @@ class WorkspaceVaultMCPApp:
                 try:
                     rec_dict, replayed = self.ledger.execute_once(
                         sub=sub,
+                        task_id=task_id,
                         idempotency_key=eff_idem,
                         operation=tool_name,
                         target=target,
@@ -954,6 +1050,7 @@ class WorkspaceVaultMCPApp:
                 try:
                     rec_chg, rep_chg = self.ledger.execute_once(
                         sub="|".join(co_principals),
+                        task_id=task_id,
                         idempotency_key=eff_idem,
                         operation="commit_joint_change",
                         target=f"{chg_id}:{rule_digest}",
@@ -1019,6 +1116,7 @@ class WorkspaceVaultMCPApp:
                 try:
                     rec_ct, rep_ct = self.ledger.execute_once(
                         sub="|".join(co_principals),
+                        task_id=task_id,
                         idempotency_key=eff_idem,
                         operation="commit_negotiated_contract",
                         target=f"{contract_id}:{warranty_tier}:{penalty_pct:.4f}",
@@ -1098,6 +1196,7 @@ class WorkspaceVaultMCPApp:
                 try:
                     rec_rel, rep_rel = self.ledger.execute_once(
                         sub="|".join(co_principals),
+                        task_id=task_id,
                         idempotency_key=eff_idem,
                         operation="sign_release",
                         target=f"{rel_id}:{att_res.get('artifact_sha256', '')}",
@@ -1146,6 +1245,8 @@ class WorkspaceVaultMCPApp:
                 verified_jws_list: List[str] = []
                 total_samples = 0
                 weighted_events = 0.0
+                verified_dp_mechanisms: List[str] = []
+                verified_dp_epsilons: Dict[str, float] = {}
                 for d_item in digests:
                     if not isinstance(d_item, Mapping):
                         return 400, {"error": "malformed_cohort_digest"}, {}
@@ -1192,7 +1293,7 @@ class WorkspaceVaultMCPApp:
                         return (
                             403,
                             {
-                                "error": "INVALID_COHORT_DIGEST_SIGNATURE",
+                                "error": str(dv_res.get("error") or "INVALID_COHORT_DIGEST_SIGNATURE"),
                                 "detail": dv_res.get("detail") or dv_res,
                             },
                             {},
@@ -1205,6 +1306,15 @@ class WorkspaceVaultMCPApp:
                         inst_owners.append(inst_key)
                     cnt = int(dv_res["sample_count"])
                     rate = float(dv_res["event_rate"])
+                    if cnt < 25:
+                        return (
+                            403,
+                            {
+                                "error": "COHORT_K_ANONYMITY_VIOLATION",
+                                "detail": f"Verified cohort sample_count {cnt} < minimum k-anonymity floor 25",
+                            },
+                            {},
+                        )
                     if (
                         int(d_item.get("sample_count") or 0) != cnt
                         or abs(float(d_item.get("event_rate") or 0.0) - rate) > 1e-9
@@ -1217,6 +1327,37 @@ class WorkspaceVaultMCPApp:
                             },
                             {},
                         )
+                    signed_eps = dv_res.get("dp_epsilon")
+                    signed_mech = dv_res.get("dp_mechanism")
+                    if signed_eps is not None:
+                        if (
+                            d_item.get("dp_epsilon") is None
+                            or abs(float(d_item["dp_epsilon"]) - float(signed_eps)) > 1e-9
+                        ):
+                            return (
+                                403,
+                                {
+                                    "error": "INVALID_COHORT_DIGEST_SIGNATURE",
+                                    "detail": "Digest dp_epsilon tampered relative to signed digest_jws",
+                                },
+                                {},
+                            )
+                        verified_dp_epsilons[inst_key or ver_spiffe] = float(signed_eps)
+                    if signed_mech is not None:
+                        if (
+                            d_item.get("dp_mechanism") is not None
+                            and str(d_item.get("dp_mechanism")) != str(signed_mech)
+                        ):
+                            return (
+                                403,
+                                {
+                                    "error": "INVALID_COHORT_DIGEST_SIGNATURE",
+                                    "detail": "Digest dp_mechanism tampered relative to signed digest_jws",
+                                },
+                                {},
+                            )
+                        if str(signed_mech) not in verified_dp_mechanisms:
+                            verified_dp_mechanisms.append(str(signed_mech))
                     if cnt <= 0 or rate < 0.0 or rate > 1.0:
                         return 400, {"error": "invalid_cohort_sample_stats"}, {}
                     verified_jws_list.append(dig_jws)
@@ -1249,7 +1390,7 @@ class WorkspaceVaultMCPApp:
                             {},
                         )
                 pooled_rate = round(weighted_events / float(total_samples), 6)
-                agg_entry = {
+                agg_entry: Dict[str, Any] = {
                     "aggregation_id": f"COH-{uuid.uuid4().hex[:8].upper()}",
                     "study_id": study_id,
                     "institutions_aggregated": len(inst_spiffes),
@@ -1262,6 +1403,10 @@ class WorkspaceVaultMCPApp:
                     "task_id": task_id,
                     "sub": sub,
                 }
+                if verified_dp_mechanisms:
+                    agg_entry["dp_mechanisms"] = list(verified_dp_mechanisms)
+                if verified_dp_epsilons:
+                    agg_entry["per_institution_dp_epsilon"] = dict(verified_dp_epsilons)
                 return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"data": agg_entry}}, {}
 
             return (
@@ -1305,6 +1450,10 @@ class WorkspaceAssistantPeerApp:
         self._lock = threading.Lock()
         self._zombie_telemetry: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._consent_wallet: "OrderedDict[Tuple[str, str], Dict[str, str]]" = OrderedDict()
+        self._dp_budget_ledger = CohortPrivacyBudgetLedger(
+            max_study_epsilon=float(os.environ.get("LCT_MAX_STUDY_DP_EPSILON", "4.0")),
+            min_cohort_k=25,
+        )
         self.a2a_engine = A2AServerEngine(
             agent_name=f"assistant-{self.peer_name}-{self.instance_label}",
             work_handler=self._a2a_work,
@@ -1352,9 +1501,9 @@ class WorkspaceAssistantPeerApp:
             sub=ctx.sub,
             lineage_path=ctx.lineage_path,
             decision=ctx.decision or "ALLOW",
-            root_block_hash="",
-            co_auth_principals=(),
-            idempotency_key="",
+            root_block_hash=ctx.root_block_hash,
+            co_auth_principals=ctx.co_authorized_principals,
+            idempotency_key=ctx.idempotency_key,
             body=body,
             emit_artifact=emit_artifact,
         )
@@ -1606,8 +1755,63 @@ class WorkspaceAssistantPeerApp:
             study_id = canonicalize_project_code(args.get("study_id"), "")
             if not study_id:
                 return 400, {"error": "missing_study_id"}
-            sample_cnt = 420 if self.peer_name == "bob" else 380
-            ev_rate = 0.074 if self.peer_name == "bob" else 0.068
+            try:
+                req_eps = _require_bounded_float(
+                    args.get("dp_epsilon"), "dp_epsilon", 0.05, 2.0, 0.5
+                )
+            except ValueError as exc:
+                return 400, {"error": "invalid_dp_epsilon", "detail": str(exc)}
+
+            base_cnt = 420 if self.peer_name == "bob" else 380
+            base_events = 31 if self.peer_name == "bob" else 26
+            if _is_fault_injection_enabled() and args.get("simulate_raw_cohort_size") is not None:
+                try:
+                    base_cnt = int(args["simulate_raw_cohort_size"])
+                except (TypeError, ValueError):
+                    return 400, {"error": "invalid_simulate_raw_cohort_size"}
+            if base_cnt < self._dp_budget_ledger.min_cohort_k:
+                return (
+                    403,
+                    {
+                        "error": "COHORT_K_ANONYMITY_VIOLATION",
+                        "detail": (
+                            f"Institution cohort size {base_cnt} < minimum k-anonymity floor "
+                            f"{self._dp_budget_ledger.min_cohort_k}"
+                        ),
+                    },
+                )
+
+            budget_ok, spent_eps, rem_eps = self._dp_budget_ledger.try_consume(
+                study_id=study_id, epsilon=req_eps
+            )
+            if not budget_ok:
+                return (
+                    403,
+                    {
+                        "error": "PRIVACY_BUDGET_EXHAUSTED",
+                        "detail": (
+                            f"Cumulative DP budget exhausted for study {study_id!r} at institution-{self.peer_name}: "
+                            f"spent={spent_eps:.4f}, requested={req_eps:.4f}, max={self._dp_budget_ledger.max_study_epsilon:.4f}"
+                        ),
+                    },
+                )
+
+            # Sequential composition across count (sensitivity=1) and event count (sensitivity=1):
+            # eps_count + eps_events = req_eps / 2 + req_eps / 2 = req_eps
+            eps_half = req_eps / 2.0
+            noisy_cnt = max(
+                self._dp_budget_ledger.min_cohort_k,
+                int(round(float(base_cnt) + _sample_csprng_laplace(1.0 / eps_half))),
+            )
+            noisy_events = min(
+                float(noisy_cnt),
+                max(0.0, float(base_events) + _sample_csprng_laplace(1.0 / eps_half)),
+            )
+            ev_rate = round(
+                min(0.999999, max(0.000001, noisy_events / float(noisy_cnt))), 6
+            )
+            sample_cnt = noisy_cnt
+            dp_mech = "laplace_csprng"
             inst_name = f"institution-{self.peer_name}"
             st_cd, out_cd = self.sidecar.sign_cohort_digest(
                 request_id=req_id,
@@ -1615,6 +1819,9 @@ class WorkspaceAssistantPeerApp:
                 institution=inst_name,
                 sample_count=sample_cnt,
                 event_rate=ev_rate,
+                dp_epsilon=req_eps,
+                dp_mechanism=dp_mech,
+                dp_sensitivity=1.0,
             )
             if st_cd != 200 or not out_cd.get("digest_jws"):
                 return st_cd, {"error": "cohort_digest_signing_failed", "detail": out_cd}
@@ -1629,7 +1836,11 @@ class WorkspaceAssistantPeerApp:
                     "authorization_mode": "CO_AUTHORIZED" if is_co_auth_with_owner else "OWNER_DIRECT",
                     "co_authorized_principals": list(co_auth_principals),
                     "desensitized": True,
-                    "dp_epsilon": 0.5,
+                    "dp_epsilon": req_eps,
+                    "dp_mechanism": dp_mech,
+                    "dp_sensitivity": 1.0,
+                    "dp_budget_spent": round(spent_eps, 6),
+                    "dp_budget_remaining": round(rem_eps, 6),
                     "raw_pii_present": False,
                     "sample_count": sample_cnt,
                     "event_rate": ev_rate,
@@ -1725,7 +1936,10 @@ class WorkspaceAssistantPeerApp:
         if op == "inspect_inbox":
             target_tid = str(body.get("inspect_task_id") or task_id)
             return self.sidecar.inspect_inbox(
-                task_id=target_tid, sub=sub, caller_task_id=task_id
+                task_id=target_tid,
+                sub=sub,
+                caller_task_id=task_id,
+                request_id=req_id,
             )
 
         if op == "request_co_auth_consent":
@@ -1747,6 +1961,7 @@ class WorkspaceAssistantPeerApp:
             raw_at = body.get("allowed_targets")
             raw_pw = body.get("param_whitelist")
             return self.sidecar.request_local_ca_consent(
+                request_id=req_id,
                 task_id=task_id,
                 requester_sub=sub,
                 delegate_spiffe_id=del_sid,

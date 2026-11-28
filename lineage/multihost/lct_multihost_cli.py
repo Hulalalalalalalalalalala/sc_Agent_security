@@ -28,6 +28,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
@@ -549,7 +550,7 @@ def _read_cluster_seeds(kube_context: str, namespace: str) -> List[str]:
     data = _read_configmap_data(kube_context, namespace, "lct-bootstrap-seeds")
     out: List[str] = []
     for raw_val in data.values():
-        for tok in re.split_seeds(raw_val):
+        for tok in re_split_seeds(raw_val):
             try:
                 norm = normalize_seed_endpoint(tok)
                 if norm not in out:
@@ -567,10 +568,6 @@ def re_split_seeds(raw_val: str) -> List[str]:
         for p in ln.split(",")
         if p.strip()
     ]
-
-
-class re:
-    split_seeds = staticmethod(re_split_seeds)
 
 
 def _handle_seeds_cmd(args: argparse.Namespace) -> int:
@@ -1449,6 +1446,48 @@ def _probe_hotel_primary_reachable(
     return res.returncode == 0
 
 
+def _probe_workspace_bob_reachable(
+    kube_context: str = "kind-lctmh-alpha",
+    require_directory_card: bool = False,
+) -> bool:
+    code = (
+        "import sys\n"
+        "from lineage.k8s.e2e_driver import GatewaySession\n"
+        "gw = GatewaySession(require_all_peers=False, max_wait_sec=3.0, peer_timeout=1.2)\n"
+        "try:\n"
+        "    gw.syncer.sync_all(require_all=False, max_wait_sec=2.0)\n"
+        f"    cards = gw.dir_client.discover(skill='workspace.tech_review', only_healthy={bool(require_directory_card)!r})\n"
+        "    bobs = [c for c in cards if 'sa/assistant-bob' in c.spiffe_id]\n"
+        "    if not bobs:\n"
+        "        sys.exit(1)\n"
+        "    r = gw.get_mtls_card(bobs[0], '/healthz', timeout=1.5)\n"
+        "    sys.exit(0 if r.status_code == 200 else 1)\n"
+        "except Exception:\n"
+        "    sys.exit(1)\n"
+        "finally:\n"
+        "    gw.syncer.stop_background_refresh()\n"
+        "    gw.mtls_bundle.cleanup()\n"
+    )
+    res = subprocess.run(
+        [
+            "kubectl",
+            "--context",
+            kube_context,
+            "-n",
+            "lineage-alpha",
+            "exec",
+            "deploy/e2e-user-gateway",
+            "--",
+            "/app/.venv/bin/python3",
+            "-c",
+            code,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
 def _trigger_or_prompt_fault(
     *,
     local_beta: bool,
@@ -1636,7 +1675,12 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
                 s3b_box["out"] = _exec_e2e_driver_phase(
                     "scenario3b_genuine_skip_level_when_pod_killed",
                     run_id,
-                    extra_args=("--sync-marker-file", marker_file),
+                    extra_args=(
+                        "--sync-marker-file",
+                        marker_file,
+                        "--operator-timeout",
+                        str(op_timeout),
+                    ),
                 )
             except Exception as exc:
                 s3b_err.append(exc)
@@ -1644,7 +1688,7 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
         t_s3b = threading.Thread(target=_s3b_worker, daemon=True)
         t_s3b.start()
         try:
-            deadline_m = time.time() + 45.0
+            deadline_m = time.time() + max(45.0, op_timeout)
             found_marker = False
             while time.time() < deadline_m:
                 if s3b_err:
@@ -1680,7 +1724,7 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
                 expect_hotel_reachable=False,
                 timeout_sec=op_timeout,
             )
-            t_s3b.join(timeout=60.0)
+            t_s3b.join(timeout=max(60.0, op_timeout + 30.0))
             if s3b_err:
                 raise s3b_err[0]
             if "out" not in s3b_box:
@@ -1751,7 +1795,9 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
         def _s6_worker() -> None:
             try:
                 s6_box["out"] = _exec_e2e_driver_phase(
-                    "scenario6_whole_cluster_partition", run_id
+                    "scenario6_whole_cluster_partition",
+                    run_id,
+                    extra_args=("--operator-timeout", str(op_timeout)),
                 )
             except Exception as exc:
                 s6_err.append(exc)
@@ -1760,7 +1806,7 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
         t_s6.start()
         partitioned = False
         try:
-            deadline_d = time.time() + 60.0
+            deadline_d = time.time() + max(60.0, op_timeout)
             while time.time() < deadline_d:
                 if s6_err:
                     raise s6_err[0]
@@ -1810,7 +1856,7 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
                 check=True,
             )
 
-            deadline_r = time.time() + 60.0
+            deadline_r = time.time() + max(60.0, op_timeout)
             while time.time() < deadline_r:
                 if s6_err:
                     raise s6_err[0]
@@ -1859,7 +1905,7 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
                 ],
                 check=True,
             )
-            t_s6.join(timeout=90.0)
+            t_s6.join(timeout=max(90.0, op_timeout + 45.0))
             if s6_err:
                 raise s6_err[0]
             if "out" not in s6_box:
@@ -1904,7 +1950,7 @@ def _run_e2e_suite_from_host(args: argparse.Namespace) -> int:
 
 
 def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
-    """Orchestrate all 5 Platform v2 Symmetric Peer Workspace Assistant Scenarios on K8s."""
+    """Orchestrate all 12 Platform v2.1 Symmetric Peer Workspace Assistant Scenarios on K8s."""
     run_id = args.run_id or time.strftime("%Y%m%d-%H%M%S")
     out_clusters = subprocess.run(["kind", "get", "clusters"], capture_output=True, text=True)
     local_clusters = set((out_clusters.stdout or "").splitlines())
@@ -1913,9 +1959,40 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
             "`workspace-demo` must be run on the host running `lctmh-alpha` (`e2e-user-gateway`)."
         )
     local_beta = ("lctmh-beta" in local_clusters) and (not args.remote_faults)
+    op_timeout = float(getattr(args, "operator_timeout", 180.0) or 180.0)
+    skip_remote_kill = bool(getattr(args, "skip_remote_kill", False))
     out_dir: Optional[Path] = Path(args.output_dir).resolve() if args.output_dir else None
+    out_json: Optional[Path] = (
+        Path(args.output_json).resolve()
+        if getattr(args, "output_json", "")
+        else None
+    )
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+
+    # Ensure co-located `beta` / `pay` clusters share alpha's OAuth client/user credentials in local rehearsal
+    from lineage.multihost.config_gen import (
+        _ensure_in_memory_oauth_secret,
+        _read_existing_oauth_creds_from_cluster,
+    )
+
+    alpha_creds_ws = _read_existing_oauth_creds_from_cluster("alpha")
+    if alpha_creds_ws is not None:
+        raw_alpha_creds_ws = json.dumps(alpha_creds_ws)
+        for peer_role in ("beta", "pay"):
+            if f"lctmh-{peer_role}" in local_clusters:
+                _ensure_in_memory_oauth_secret(
+                    role=peer_role,
+                    sts_engine="lightweight",
+                    import_creds_json=raw_alpha_creds_ws,
+                )
+                _trigger_pod_volume_sync(
+                    ROLE_SPECS[peer_role].kube_context,
+                    ROLE_SPECS[peer_role].namespace,
+                    "oauth-creds-sync-ts",
+                )
 
     summary: Dict[str, Any] = {
         "run_id": run_id,
@@ -1996,7 +2073,7 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
 
     if _want_sc("4B"):
         print("[workspace-demo] Scenario 4B: 3-Tier Alice -> Bob -> Dave Upward Skip-Level Return...", flush=True)
-        if local_beta:
+        if local_beta or not skip_remote_kill:
             alpha_ports = read_cluster_role_ports("alpha", topology="workspace") or {}
             sync_svc = render_e2e_sync_service_manifest(
                 namespace="lineage-alpha", node_port=alpha_ports.get("e2e_sync_hook")
@@ -2033,7 +2110,12 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
                     s4b_box["out"] = _exec_e2e_driver_phase(
                         "ws_scenario4b",
                         run_id,
-                        extra_args=("--sync-marker-file", "/tmp/ws_s4b_sync"),
+                        extra_args=(
+                            "--sync-marker-file",
+                            "/tmp/ws_s4b_sync",
+                            "--operator-timeout",
+                            str(op_timeout),
+                        ),
                     )
                 except BaseException as exc:
                     s4b_err.append(exc)
@@ -2041,8 +2123,9 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
             t_w = threading.Thread(target=_s4b_worker, daemon=True)
             t_w.start()
             bob_killed = False
+            fault_sh = REPO_ROOT / "lineage" / "scripts" / "multihost.sh"
             try:
-                dl = time.time() + 45.0
+                dl = time.time() + max(45.0, op_timeout)
                 while time.time() < dl:
                     if s4b_err or not t_w.is_alive():
                         break
@@ -2068,11 +2151,26 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
                     time.sleep(0.25)
                 if s4b_err:
                     raise s4b_err[0]
-                fault_sh = REPO_ROOT / "lineage" / "scripts" / "multihost.sh"
-                subprocess.run(
-                    ["bash", str(fault_sh), "fault", "--kill", "assistant-bob", "--fast"],
-                    check=True,
-                )
+                if local_beta:
+                    subprocess.run(
+                        ["bash", str(fault_sh), "fault", "--kill", "assistant-bob", "--fast"],
+                        check=True,
+                    )
+                else:
+                    print("", flush=True)
+                    print("============================================================================", flush=True)
+                    print(" [ACTION REQUIRED ON Machine 2 (beta)] Run the following command now:", flush=True)
+                    print("   bash lineage/scripts/multihost.sh fault --kill assistant-bob --fast", flush=True)
+                    print("============================================================================", flush=True)
+                    rem_dl = time.time() + op_timeout
+                    while time.time() < rem_dl:
+                        if not _probe_workspace_bob_reachable(require_directory_card=False):
+                            break
+                        time.sleep(1.0)
+                    else:
+                        raise TimeoutError(
+                            f"Timed out ({op_timeout}s) waiting for remote assistant-bob kill on Machine 2 (beta)"
+                        )
                 bob_killed = True
                 subprocess.run(
                     [
@@ -2090,7 +2188,7 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
                     ],
                     check=True,
                 )
-                t_w.join(timeout=65.0)
+                t_w.join(timeout=max(65.0, op_timeout + 30.0))
                 if s4b_err:
                     raise s4b_err[0]
                 if "out" not in s4b_box:
@@ -2098,11 +2196,22 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
                 _save_ws("4b_skip_level_return", s4b_box["out"])
             finally:
                 if bob_killed:
-                    fault_sh = REPO_ROOT / "lineage" / "scripts" / "multihost.sh"
-                    subprocess.run(
-                        ["bash", str(fault_sh), "fault", "--restore", "assistant-bob"],
-                        check=True,
-                    )
+                    if local_beta:
+                        subprocess.run(
+                            ["bash", str(fault_sh), "fault", "--restore", "assistant-bob"],
+                            check=True,
+                        )
+                    else:
+                        print("", flush=True)
+                        print("============================================================================", flush=True)
+                        print(" [ACTION REQUIRED ON Machine 2 (beta)] Restore assistant-bob now:", flush=True)
+                        print("   bash lineage/scripts/multihost.sh fault --restore assistant-bob", flush=True)
+                        print("============================================================================", flush=True)
+                        rest_dl = time.time() + op_timeout
+                        while time.time() < rest_dl:
+                            if _probe_workspace_bob_reachable(require_directory_card=True):
+                                break
+                            time.sleep(1.0)
                 subprocess.run(
                     [
                         "kubectl",
@@ -2164,6 +2273,11 @@ def _run_workspace_demo_from_host(args: argparse.Namespace) -> int:
             json.dumps(clean_sum, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+    if out_json is not None:
+        out_json.write_text(
+            json.dumps(clean_sum, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
     print(
         json.dumps(
             {
@@ -2188,8 +2302,15 @@ def _run_pi_demo_from_host(args: argparse.Namespace) -> int:
             "`pi-demo` must be run on the host running `lctmh-alpha` (`e2e-user-gateway` + `pi-assistant-alice`)."
         )
     out_dir: Optional[Path] = Path(args.output_dir).resolve() if args.output_dir else None
+    out_json_pi: Optional[Path] = (
+        Path(args.output_json).resolve()
+        if getattr(args, "output_json", "")
+        else None
+    )
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
+    if out_json_pi is not None:
+        out_json_pi.parent.mkdir(parents=True, exist_ok=True)
 
     # Ensure co-located `beta` / `pay` clusters share alpha's sovereign OAuth user credentials in local rehearsal
     from lineage.multihost.config_gen import (
@@ -2206,6 +2327,11 @@ def _run_pi_demo_from_host(args: argparse.Namespace) -> int:
                     role=peer_role,
                     sts_engine="lightweight",
                     import_creds_json=raw_alpha_creds,
+                )
+                _trigger_pod_volume_sync(
+                    ROLE_SPECS[peer_role].kube_context,
+                    ROLE_SPECS[peer_role].namespace,
+                    "oauth-creds-sync-ts",
                 )
 
     wanted_cs = {
@@ -2282,6 +2408,11 @@ def _run_pi_demo_from_host(args: argparse.Namespace) -> int:
     clean_sum = _scrub(summary)
     if out_dir is not None:
         (out_dir / "pi_agent_case_study_summary.json").write_text(
+            json.dumps(clean_sum, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    if out_json_pi is not None:
+        out_json_pi.write_text(
             json.dumps(clean_sum, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
@@ -2405,13 +2536,142 @@ def _handle_oauth_cmd(args: argparse.Namespace) -> int:
         roles = [r for r in _detect_local_lctmh_roles(args.roles) if r != "audit"]
         updated: List[Dict[str, Any]] = []
         for r in roles:
-            updated.append(
-                _ensure_in_memory_oauth_secret(
-                    role=r,
-                    sts_engine="lightweight",
-                    import_creds_json=raw_json,
-                )
+            spec = ROLE_SPECS[r]
+            sts_dep = f"{spec.ca_short_prefix}-sts"
+            p_sts = subprocess.run(
+                [
+                    "kubectl",
+                    "--context",
+                    spec.kube_context,
+                    "-n",
+                    spec.namespace,
+                    "get",
+                    "deploy",
+                    sts_dep,
+                    "-o",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
             )
+            actual_eng = "lightweight"
+            if p_sts.returncode != 0:
+                actual_eng = "none"
+            else:
+                try:
+                    dep_obj = json.loads(p_sts.stdout)
+                    containers = (((dep_obj.get("spec") or {}).get("template") or {}).get("spec") or {}).get(
+                        "containers"
+                    ) or []
+                    imgs = " ".join(str(c.get("image") or "") for c in containers).lower()
+                    if "keycloak" in imgs:
+                        actual_eng = "keycloak"
+                except Exception:
+                    pass
+            res_u = _ensure_in_memory_oauth_secret(
+                role=r,
+                sts_engine=actual_eng,
+                import_creds_json=raw_json,
+            )
+            _trigger_pod_volume_sync(
+                spec.kube_context, spec.namespace, "oauth-creds-sync-ts"
+            )
+            restarted_deps: List[str] = []
+            if not getattr(args, "no_restart", False):
+                if actual_eng != "none":
+                    subprocess.run(
+                        [
+                            "kubectl",
+                            "--context",
+                            spec.kube_context,
+                            "-n",
+                            spec.namespace,
+                            "rollout",
+                            "restart",
+                            f"deploy/{sts_dep}",
+                        ],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                    )
+                    subprocess.run(
+                        [
+                            "kubectl",
+                            "--context",
+                            spec.kube_context,
+                            "-n",
+                            spec.namespace,
+                            "rollout",
+                            "status",
+                            f"deploy/{sts_dep}",
+                            "--timeout=240s",
+                        ],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                    )
+                    restarted_deps.append(sts_dep)
+                p_all_deps = subprocess.run(
+                    [
+                        "kubectl",
+                        "--context",
+                        spec.kube_context,
+                        "-n",
+                        spec.namespace,
+                        "get",
+                        "deploy",
+                        "-o",
+                        "jsonpath={.items[*].metadata.name}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                skip_ctrl = {
+                    f"{spec.ca_short_prefix}-ca",
+                    "alpha-ca" if r == "alpha" else "",
+                    "beta-ca" if r == "beta" else "",
+                    "payment-ca" if r == "pay" else "",
+                    f"{spec.ca_short_prefix}-directory",
+                    f"{spec.ca_short_prefix}-revocation",
+                    sts_dep,
+                }
+                workload_deps = [
+                    d.strip()
+                    for d in (p_all_deps.stdout or "").split()
+                    if d.strip() and d.strip() not in skip_ctrl
+                ]
+                for w_dep in workload_deps:
+                    subprocess.run(
+                        [
+                            "kubectl",
+                            "--context",
+                            spec.kube_context,
+                            "-n",
+                            spec.namespace,
+                            "rollout",
+                            "restart",
+                            f"deploy/{w_dep}",
+                        ],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                    )
+                for w_dep in workload_deps:
+                    subprocess.run(
+                        [
+                            "kubectl",
+                            "--context",
+                            spec.kube_context,
+                            "-n",
+                            spec.namespace,
+                            "rollout",
+                            "status",
+                            f"deploy/{w_dep}",
+                            "--timeout=180s",
+                        ],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                    )
+                    restarted_deps.append(w_dep)
+            res_u["restarted_deployments"] = restarted_deps
+            updated.append(res_u)
         print(json.dumps({"imported_roles": updated}, indent=2))
         return 0
     return 1
@@ -2784,12 +3044,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     p_ws.add_argument("--run-id", default="")
     p_ws.add_argument("--output-dir", default="")
+    p_ws.add_argument("--output-json", default="")
     p_ws.add_argument(
         "--scenarios",
         default="",
         help="Optional comma-separated scenario filter (e.g. 6,7,8,9,10,11)",
     )
     p_ws.add_argument("--remote-faults", action="store_true")
+    p_ws.add_argument("--skip-remote-kill", action="store_true")
+    p_ws.add_argument("--operator-timeout", type=float, default=180.0)
 
     # pi-demo
     p_pi = sub.add_parser(
@@ -2798,6 +3061,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     p_pi.add_argument("--run-id", default="")
     p_pi.add_argument("--output-dir", default="")
+    p_pi.add_argument("--output-json", default="")
     p_pi.add_argument(
         "--case-studies",
         default="1,2",
@@ -2812,17 +3076,18 @@ def build_cli_parser() -> argparse.ArgumentParser:
     o_sub = p_oauth.add_subparsers(dest="oauth_cmd", required=True)
     p_o_exp = o_sub.add_parser(
         "export-creds",
-        help="Export Secret/lct-oauth-credentials to a 0600 file (for 4-machine oauth_centralized)",
+        help="Export Secret/lct-oauth-credentials to a 0600 file (for 4-machine oauth_centralized / workspace / pi)",
     )
     p_o_exp.add_argument("--role", default="alpha")
     p_o_exp.add_argument("--output", required=True)
 
     p_o_imp = o_sub.add_parser(
         "import-creds",
-        help="Import OAuth client credentials file into local lctmh-* clusters",
+        help="Import OAuth client credentials file into local lctmh-* clusters (updating Keycloak/STS & restarting sidecars)",
     )
     p_o_imp.add_argument("file")
     p_o_imp.add_argument("--roles", default="")
+    p_o_imp.add_argument("--no-restart", action="store_true")
 
     # deprecated update-peer-ips
     p_dep = sub.add_parser(

@@ -288,16 +288,14 @@ class Milestone8OAuthAndCompareTests(unittest.TestCase):
                 sts_origins=u_beta,
                 subject_token=t0_alpha,
                 target_audience="spiffe://org-beta.io/ns/lineage-beta/sa/flight-specialist",
-                caller_spiffe_id=orch_id.spiffe_id,
-                caller_workload_svid=orch_id.workload_svid,
+                caller_identity=orch_id,
             )
-            # Cross-org Hop 2: FlightSpecialist (`org-beta.io`) -> Payment STS (`org-payment.io`) using SPIFFE SVID ONLY!
+            # Cross-org Hop 2: FlightSpecialist (`org-beta.io`) -> Payment STS (`org-payment.io`) using SPIFFE PoP!
             ex_pay = cli.exchange_token(
                 sts_origins=u_pay,
                 subject_token=ex_beta.access_token,
                 target_audience="spiffe://org-payment.io/ns/lineage-pay/sa/travel-ops-mcp",
-                caller_spiffe_id=flight_id.spiffe_id,
-                caller_workload_svid=flight_id.workload_svid,
+                caller_identity=flight_id,
             )
 
             pay_verifier = OIDCTokenVerifier(
@@ -351,8 +349,7 @@ class Milestone8OAuthAndCompareTests(unittest.TestCase):
                     sts_origins=u_beta,
                     subject_token=forged_subj,
                     target_audience="flight-specialist",
-                    caller_spiffe_id=orch_id.spiffe_id,
-                    caller_workload_svid=orch_id.workload_svid,
+                    caller_identity=orch_id,
                 )
             self.assertIn("unknown_signing_kid", str(ctx_forged.exception))
         finally:

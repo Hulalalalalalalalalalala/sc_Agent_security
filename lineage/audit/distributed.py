@@ -33,7 +33,7 @@ from lineage.identity.spiffe import IdentityError, SpiffeId, TrustDomainCA, Work
 from lineage.identity.trust_bundle import TrustBundleResolver
 
 _K8S_INTERNAL_DNS_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:svc|svc\.cluster\.local)$"
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:svc|svc\.cluster\.local)\Z"
 )
 
 
@@ -161,9 +161,9 @@ class DistributedAuditor:
             raise LocatorError(f"Malformed audit target URL {url!r}")
         if sp.username is not None or sp.password is not None:
             raise LocatorError(f"Credentials in audit target URL {url!r} are forbidden")
-        if self.mtls_bundle is not None and is_workload and sp.scheme != "https":
+        if self.mtls_bundle is not None and sp.scheme != "https":
             raise LocatorError(
-                f"Plaintext {sp.scheme}:// workload audit URL {url!r} forbidden when mTLS bundle is active"
+                f"Plaintext {sp.scheme}:// audit URL {url!r} forbidden when mTLS bundle is active"
             )
         host_l = sp.hostname.strip().lower()
         if _K8S_INTERNAL_DNS_RE.match(host_l):
@@ -213,8 +213,20 @@ class DistributedAuditor:
         td = str(trust_domain or "").strip().lower()
         if not td:
             return []
-        urls: List[str] = list(self._domain_ca_urls.get(td, ()))
+        urls: List[str] = []
         if self.descriptor_store is not None:
+            desc = self.descriptor_store.get_descriptor(td)
+            if desc is not None:
+                for loc in desc.get_locators("ca_audit"):
+                    orig = str(loc.origin_url).rstrip("/")
+                    if orig and orig not in urls:
+                        urls.append(orig)
+        for cfg_u in self._domain_ca_urls.get(td, ()):
+            if self.mtls_bundle is not None and urls and not cfg_u.startswith("https://"):
+                continue
+            if cfg_u and cfg_u not in urls:
+                urls.append(cfg_u)
+        if self.mtls_bundle is None and self.descriptor_store is not None:
             desc = self.descriptor_store.get_descriptor(td)
             if desc is not None:
                 for loc in desc.get_locators("ca_bundle"):
@@ -263,15 +275,38 @@ class DistributedAuditor:
         if not candidate_urls:
             return None, "no_verified_locator"
         last_err = "unreachable"
+        eff_target_spiffe = (
+            expected_spiffe_id
+            if expected_spiffe_id
+            else (
+                f"spiffe://{expected_trust_domain}/authority/root"
+                if expected_trust_domain
+                else None
+            )
+        )
+        override_spiffe_by_url = {
+            str(u).rstrip("/"): sid
+            for sid, urls in self._spiffe_urls.items()
+            for u in urls
+        }
         for base_url in candidate_urls:
             clean_base = str(base_url).rstrip("/")
             target_url = f"{clean_base}/v1/audit/local"
-            hdrs = build_audit_query_headers(self.signer, task_id=task_id)
+            cand_target_spiffe = (
+                eff_target_spiffe
+                if expected_spiffe_id
+                else override_spiffe_by_url.get(clean_base, eff_target_spiffe)
+            )
+            hdrs = build_audit_query_headers(
+                self.signer, task_id=task_id, target_aud=cand_target_spiffe
+            )
             try:
                 verify_cfg = self._verify_kwarg(
                     target_url,
                     expected_trust_domain=expected_trust_domain,
-                    expected_spiffe_id=expected_spiffe_id,
+                    expected_spiffe_id=(
+                        cand_target_spiffe if target_url.startswith("https://") else expected_spiffe_id
+                    ),
                 )
                 with httpx.Client(
                     verify=verify_cfg,
@@ -514,7 +549,7 @@ class DistributedAuditor:
             _enqueue_domain_ca(td, 0, required=(td in seed_td_set))
         if self.descriptor_store is not None:
             try:
-                snap = self.descriptor_store.snapshot()
+                snap = self.descriptor_store.all_descriptors()
                 for td in snap.keys():
                     _enqueue_domain_ca(td, 0, required=(td in seed_td_set))
             except Exception:
@@ -567,6 +602,10 @@ class DistributedAuditor:
                 if entry.task_id != clean_task:
                     continue
                 deduped_entries[(entry.stream_id, entry.stream_seq)] = entry
+                # Verify cryptographic entry signature BEFORE following any BFS pointers so
+                # forged/tampered entries from a compromised peer cannot poison or exhaust `max_nodes`!
+                if self.auditor._verify_entry_signature(entry) is not None:
+                    continue
                 req_workloads, opt_workloads, ref_domains = self._extract_referenced_targets(entry)
                 for r_td in sorted(ref_domains):
                     _enqueue_domain_ca(r_td, cur_depth + 1, required=True)

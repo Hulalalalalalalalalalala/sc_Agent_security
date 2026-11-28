@@ -178,6 +178,7 @@ class SidecarLoopbackClient:
             headers={"X-LCT-Loopback-Auth": self.loopback_secret},
             timeout=http_timeout or self.default_timeout,
             trust_env=False,
+            follow_redirects=False,
         )
         return resp.status_code, resp.json()
 
@@ -234,6 +235,7 @@ class SidecarLoopbackClient:
         arguments: Mapping[str, Any],
         timeout: float = 15.0,
         required_skill: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         req_body: Dict[str, Any] = {
             "action": "call_tool",
@@ -248,6 +250,8 @@ class SidecarLoopbackClient:
                 "params": {"name": tool_name, "arguments": dict(arguments)},
             },
         }
+        if request_id:
+            req_body["request_id"] = request_id
         clean_url = (mcp_url or "").strip()
         if clean_url.startswith("skill://"):
             req_body["required_skill"] = clean_url[len("skill://") :]
@@ -367,15 +371,22 @@ class SidecarLoopbackClient:
         return self._post(body, http_timeout=10.0)
 
     def inspect_inbox(
-        self, task_id: str, sub: str, caller_task_id: Optional[str] = None
+        self,
+        task_id: str,
+        sub: str,
+        caller_task_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
+        req_body: Dict[str, Any] = {
+            "action": "inspect_inbox",
+            "task_id": task_id,
+            "sub": sub,
+            "caller_task_id": caller_task_id or task_id,
+        }
+        if request_id:
+            req_body["request_id"] = request_id
         return self._post(
-            {
-                "action": "inspect_inbox",
-                "task_id": task_id,
-                "sub": sub,
-                "caller_task_id": caller_task_id or task_id,
-            },
+            req_body,
             http_timeout=5.0,
         )
 
@@ -1162,7 +1173,7 @@ class SettlementConvergerApp:
         )
 
         st_in, inbox = self.sidecar.inspect_inbox(
-            task_id=task_id, sub=sub, caller_task_id=task_id
+            task_id=task_id, sub=sub, caller_task_id=task_id, request_id=req_id
         )
         if st_in != 200:
             return st_in, inbox
@@ -1225,6 +1236,7 @@ class SettlementConvergerApp:
                     "reference_id": ref_id,
                     "city": city,
                 },
+                request_id=req_id,
             )
             outcome_entry: Dict[str, Any] = {
                 "http_status": st_pay,
@@ -1452,7 +1464,9 @@ class OrchestratorAlphaApp:
                         "detail": "Cross-task inspect_task_id requires LCT_ENABLE_FAULT_INJECTION=true",
                     },
                 )
-            return self.sidecar.inspect_inbox(tid, sub=sub, caller_task_id=task_id)
+            return self.sidecar.inspect_inbox(
+                tid, sub=sub, caller_task_id=task_id, request_id=req_id
+            )
 
         if op == "delegate_upward_return_chain":
             sim_unreach = bool(body.get("simulate_direct_parent_unreachable", False))

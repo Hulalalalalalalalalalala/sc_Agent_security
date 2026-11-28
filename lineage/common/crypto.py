@@ -34,6 +34,8 @@ PrivateKeyTypes = Union[ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey]
 
 SUPPORTED_ALGS = frozenset({"ES256", "RS256"})
 _P256_COORD_SIZE = 32
+_P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_HALF_ORDER = _P256_ORDER // 2
 
 SENSITIVE_KEYS = frozenset(
     {
@@ -72,9 +74,11 @@ def b64url_encode(data: bytes) -> str:
 
 
 def b64url_decode(text: str) -> bytes:
-    """Decode URL-safe Base64 string without padding, rejecting malformed input."""
+    """Decode URL-safe Base64 string without padding, rejecting malformed or padded input."""
     if not isinstance(text, str) or not text:
         raise CryptoError("Invalid empty or non-string base64url input")
+    if "=" in text:
+        raise CryptoError("Padding '=' is forbidden in canonical base64url encoding")
     rem = len(text) % 4
     if rem == 1:
         raise CryptoError("Invalid base64url length")
@@ -84,7 +88,7 @@ def b64url_decode(text: str) -> bytes:
     except Exception as exc:
         raise CryptoError(f"Base64url decode failed: {exc}") from exc
     # Enforce canonical base64url encoding (prevents malleable trailing-bit tricks!)
-    if b64url_encode(decoded) != text.rstrip("="):
+    if b64url_encode(decoded) != text:
         raise CryptoError("Non-canonical base64url encoding rejected")
     return decoded
 
@@ -393,6 +397,8 @@ class KeyPair:
         ):
             der_sig = self._private_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
             r, s = decode_dss_signature(der_sig)
+            if s > _P256_HALF_ORDER:
+                s = _P256_ORDER - s
             return r.to_bytes(_P256_COORD_SIZE, "big") + s.to_bytes(
                 _P256_COORD_SIZE, "big"
             )
@@ -420,8 +426,10 @@ def verify_bytes_signature(
                 )
             r = int.from_bytes(signature[:_P256_COORD_SIZE], "big")
             s = int.from_bytes(signature[_P256_COORD_SIZE:], "big")
-            if r == 0 or s == 0:
-                raise CryptoError("Invalid zero ECDSA signature component")
+            if r <= 0 or r >= _P256_ORDER or s <= 0:
+                raise CryptoError("Invalid out-of-range ECDSA signature component")
+            if s > _P256_HALF_ORDER:
+                raise CryptoError("Non-canonical high-S ECDSA signature rejected")
             der_sig = encode_dss_signature(r, s)
             pub_key.verify(der_sig, signing_input, ec.ECDSA(hashes.SHA256()))
             return

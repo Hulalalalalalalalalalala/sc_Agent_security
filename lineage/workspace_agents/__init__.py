@@ -19,6 +19,7 @@ from lineage.workspace_agents.intent_router import (
     WorkspaceIntentRouter,
 )
 from lineage.workspace_agents.peer_apps import (
+    CohortPrivacyBudgetLedger,
     IdempotencyConflictError,
     IdempotencyLedger,
     IdempotencyRecord,
@@ -28,6 +29,7 @@ from lineage.workspace_agents.peer_apps import (
 )
 
 __all__ = [
+    "CohortPrivacyBudgetLedger",
     "IdempotencyConflictError",
     "IdempotencyLedger",
     "IdempotencyRecord",

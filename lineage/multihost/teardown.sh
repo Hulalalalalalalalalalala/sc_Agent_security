@@ -14,7 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LINEAGE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${LINEAGE_DIR}/.." && pwd)"
 
-export PATH="${REPO_ROOT}/.tools/bin:${HOME}/.local/bin:${HOME}/.docker/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+export PATH="${REPO_ROOT}/.tools/bin:${REPO_ROOT}/.tools/ollama:${HOME}/.local/bin:${HOME}/.docker/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
 export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
 
 resolve_python() {
@@ -22,6 +22,15 @@ resolve_python() {
     echo "${LCT_PYTHON}"
     return
   fi
+  for cand in \
+    "${REPO_ROOT}/.venv/bin/python3" \
+    "${REPO_ROOT}/src/cortex/authbridge/venv/bin/python3" \
+    "$(command -v python3 2>/dev/null || true)"; do
+    if [[ -n "${cand}" && -x "${cand}" ]] && "${cand}" -c "import cryptography, httpx, yaml" >/dev/null 2>&1; then
+      echo "${cand}"
+      return
+    fi
+  done
   for cand in \
     "${REPO_ROOT}/.venv/bin/python3" \
     "${REPO_ROOT}/src/cortex/authbridge/venv/bin/python3" \
@@ -89,10 +98,10 @@ else
   done
 fi
 
-if kubectl config get-contexts -o name 2>/dev/null | grep -qx "kind-agent-identity-lab"; then
-  kubectl config use-context "kind-agent-identity-lab" >/dev/null 2>&1 || true
-elif [[ -n "${ORIG_CTX}" && "${ORIG_CTX}" != kind-lctmh-* ]] && kubectl config get-contexts -o name 2>/dev/null | grep -qx "${ORIG_CTX}"; then
+if [[ -n "${ORIG_CTX}" && "${ORIG_CTX}" != kind-lctmh-* ]] && kubectl config get-contexts -o name 2>/dev/null | grep -qx "${ORIG_CTX}"; then
   kubectl config use-context "${ORIG_CTX}" >/dev/null 2>&1 || true
+elif kubectl config get-contexts -o name 2>/dev/null | grep -qx "kind-agent-identity-lab"; then
+  kubectl config use-context "kind-agent-identity-lab" >/dev/null 2>&1 || true
 fi
 
 echo "[teardown] Completed. Active lctmh-* containers remaining: $(docker ps -a --format '{{.Names}}' | grep -c '^lctmh-' || true)"

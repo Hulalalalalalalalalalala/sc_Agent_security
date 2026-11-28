@@ -166,7 +166,8 @@ export class LCTSidecarClient {
     delegateSpiffeId = null,
     trustDomain = null,
     tools = [],
-    ownerOidcToken,
+    ownerOidcToken = null,
+    ownerGrantHandle = null,
     numericBounds = null,
     allowedTargets = null,
     paramWhitelist = null,
@@ -178,11 +179,12 @@ export class LCTSidecarClient {
       action: "request_peer_consent",
       request_id: requestId,
       tools,
-      owner_oidc_token: ownerOidcToken,
       max_calls: maxCalls,
       handshake_hop_segment: handshakeHopSegment,
       timeout: 20.0,
     };
+    if (ownerGrantHandle) body.owner_grant_handle = ownerGrantHandle;
+    if (ownerOidcToken) body.owner_oidc_token = ownerOidcToken;
     if (requiredSkill) body.required_skill = requiredSkill;
     if (delegateSpiffeId) body.delegate_spiffe_id = delegateSpiffeId;
     if (trustDomain) body.trust_domain = trustDomain;
@@ -336,7 +338,8 @@ export function createLoopbackAgentServer({ port = 9001, secret, handler }) {
   };
 
   const server = http.createServer((req, res) => {
-    if (req.method === "GET" && req.url === "/healthz") {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (req.method === "GET" && urlPath === "/healthz") {
       sendJson(res, 200, { status: "ok", lang: "node" });
       return;
     }
@@ -345,7 +348,7 @@ export function createLoopbackAgentServer({ port = 9001, secret, handler }) {
       sendJson(res, 403, { error: "direct_loopback_bypass_blocked" });
       return;
     }
-    if (req.method !== "POST" || !["/a2a/task", "/a2a", "/"].includes(req.url || "")) {
+    if (req.method !== "POST" || !["/a2a/task", "/a2a", "/"].includes(urlPath)) {
       sendJson(res, 404, { error: "route_not_found" });
       return;
     }
@@ -366,9 +369,18 @@ export function createLoopbackAgentServer({ port = 9001, secret, handler }) {
     });
     req.on("end", async () => {
       if (bodyTooLarge) return;
+      let body;
       try {
         const rawTxt = Buffer.concat(chunks).toString("utf8") || "{}";
-        const body = JSON.parse(rawTxt);
+        body = JSON.parse(rawTxt);
+      } catch (err) {
+        sendJson(res, 400, {
+          error: "malformed_json_body",
+          detail: String(err?.message || err),
+        });
+        return;
+      }
+      try {
         const lctCtx = extractLCTContext(req.headers);
         const { status, response } = await handler(lctCtx, body);
         sendJson(res, status, response);

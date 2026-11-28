@@ -52,6 +52,7 @@ from lineage.identity.trust_bundle import TrustBundleResolver
 
 DESCRIPTOR_SERVICE_KEYS: Tuple[str, ...] = (
     "ca_bundle",
+    "ca_audit",
     "directory_federation",
     "revocation_federation",
     "audit_collector",

@@ -64,7 +64,7 @@ def run_benchmarks(iterations: int = 200) -> Dict[str, Any]:
     cas_cycle = [ca_alpha, ca_beta, ca_pay]
     w_drv = ca_alpha.issue_workload("/ns/entry/sa/driver")
     w_tool = ca_pay.issue_workload("/ns/tools/sa/bench-tool")
-    w_rev = ca_alpha.issue_workload("/ns/sys/sa/rev-bench")
+    w_rev = ca_alpha.issue_workload("/ns/sys/sa/revocation")
 
     # Pre-provision chain agents up to depth 8
     agents = [
@@ -84,7 +84,7 @@ def run_benchmarks(iterations: int = 200) -> Dict[str, Any]:
     t_root = mint_root_token(
         ca_alpha,
         "bench-task",
-        "user:alice",
+        "user:alice@org-alpha.io",
         w_drv.jkt,
         agents[0].spiffe_id,
         agents[0].jkt,

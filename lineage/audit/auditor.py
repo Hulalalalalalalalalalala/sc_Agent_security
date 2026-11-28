@@ -23,7 +23,7 @@ And cryptographically recognizes legitimate resilience transitions:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from lineage.audit.logger import AuditEntry, AuditEventType
 from lineage.common.crypto import CryptoError, jws_verify_compact
@@ -109,7 +109,11 @@ class CausalChainAuditor:
             mode=VerificationMode.LOCAL_FULL_CHAIN,
         )
 
-    def _verify_entry_signature(self, entry: AuditEntry) -> Optional[str]:
+    def _verify_entry_signature(
+        self,
+        entry: AuditEntry,
+        svid_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Optional[str]:
         """Verify entry_hash and node_signature against TrustBundleResolver."""
         expected_hash = entry.compute_expected_hash()
         if entry.entry_hash != expected_hash:
@@ -125,11 +129,24 @@ class CausalChainAuditor:
                     expected_typ="lct-audit-sig+jwt",
                 )
             elif entry.auth_mode == "workload":
-                svid_claims = self.trust_resolver.verify_workload_svid(
-                    entry.node_svid_or_domain,
-                    expected_spiffe_id=entry.node_spiffe_id,
-                    now=entry.timestamp,
-                )
+                svid_claims: Optional[Dict[str, Any]] = None
+                if svid_cache is not None:
+                    cached_c = svid_cache.get(entry.node_svid_or_domain)
+                    if (
+                        cached_c is not None
+                        and str(cached_c.get("sub") or "") == entry.node_spiffe_id
+                        and float(cached_c.get("iat", 0.0)) <= entry.timestamp + 5.0
+                        and float(cached_c.get("exp", 0.0)) > entry.timestamp - 5.0
+                    ):
+                        svid_claims = cached_c
+                if svid_claims is None:
+                    svid_claims = self.trust_resolver.verify_workload_svid(
+                        entry.node_svid_or_domain,
+                        expected_spiffe_id=entry.node_spiffe_id,
+                        now=entry.timestamp,
+                    )
+                    if svid_cache is not None:
+                        svid_cache[entry.node_svid_or_domain] = svid_claims
                 node_jwk = svid_claims["cnf"]["jwk"]
                 _, signed_payload = jws_verify_compact(
                     entry.node_signature,
@@ -165,6 +182,8 @@ class CausalChainAuditor:
         for e in all_entries:
             by_stream.setdefault(e.stream_id, []).append(e)
 
+        svid_verify_cache: Dict[str, Dict[str, Any]] = {}
+        stream_anomalies_by_task: Dict[str, List[AuditAnomaly]] = {}
         stream_ok = True
         for stream_id, s_entries in sorted(by_stream.items()):
             s_entries.sort(key=lambda x: x.stream_seq)
@@ -174,7 +193,7 @@ class CausalChainAuditor:
             slice_prev_hash: Optional[str] = None
 
             for item in s_entries:
-                sig_err = self._verify_entry_signature(item)
+                sig_err = self._verify_entry_signature(item, svid_cache=svid_verify_cache)
                 if sig_err is not None:
                     stream_ok = False
                     code = (
@@ -182,68 +201,68 @@ class CausalChainAuditor:
                         if "entry_hash mismatch" in sig_err
                         else "NODE_SIGNATURE_INVALID"
                     )
-                    anomalies.append(
-                        AuditAnomaly(
-                            code=code,
-                            task_id=item.task_id,
-                            stream_id=stream_id,
-                            stream_seq=item.stream_seq,
-                            detail=sig_err,
-                        )
+                    a_sig = AuditAnomaly(
+                        code=code,
+                        task_id=item.task_id,
+                        stream_id=stream_id,
+                        stream_seq=item.stream_seq,
+                        detail=sig_err,
                     )
+                    anomalies.append(a_sig)
+                    stream_anomalies_by_task.setdefault(item.task_id, []).append(a_sig)
 
                 if check_stream_continuity:
                     if item.stream_seq != expected_seq:
                         stream_ok = False
-                        anomalies.append(
-                            AuditAnomaly(
-                                code="STREAM_SEQ_GAP_OR_DUPLICATE",
-                                task_id=item.task_id,
-                                stream_id=stream_id,
-                                stream_seq=item.stream_seq,
-                                detail=f"Expected stream_seq={expected_seq}, got {item.stream_seq} (deleted or duplicated log entry)",
-                            )
+                        a_gap = AuditAnomaly(
+                            code="STREAM_SEQ_GAP_OR_DUPLICATE",
+                            task_id=item.task_id,
+                            stream_id=stream_id,
+                            stream_seq=item.stream_seq,
+                            detail=f"Expected stream_seq={expected_seq}, got {item.stream_seq} (deleted or duplicated log entry)",
                         )
+                        anomalies.append(a_gap)
+                        stream_anomalies_by_task.setdefault(item.task_id, []).append(a_gap)
                     if item.prev_entry_hash != expected_prev:
                         stream_ok = False
-                        anomalies.append(
-                            AuditAnomaly(
-                                code="PREV_HASH_CHAIN_BROKEN",
-                                task_id=item.task_id,
-                                stream_id=stream_id,
-                                stream_seq=item.stream_seq,
-                                detail=f"prev_entry_hash={item.prev_entry_hash!r} != previous entry_hash={expected_prev!r}",
-                            )
+                        a_prev = AuditAnomaly(
+                            code="PREV_HASH_CHAIN_BROKEN",
+                            task_id=item.task_id,
+                            stream_id=stream_id,
+                            stream_seq=item.stream_seq,
+                            detail=f"prev_entry_hash={item.prev_entry_hash!r} != previous entry_hash={expected_prev!r}",
                         )
+                        anomalies.append(a_prev)
+                        stream_anomalies_by_task.setdefault(item.task_id, []).append(a_prev)
                     expected_seq = item.stream_seq + 1
                     expected_prev = item.entry_hash
                 else:
                     if slice_prev_seq is not None:
                         if item.stream_seq <= slice_prev_seq:
                             stream_ok = False
-                            anomalies.append(
-                                AuditAnomaly(
-                                    code="STREAM_SEQ_GAP_OR_DUPLICATE",
-                                    task_id=item.task_id,
-                                    stream_id=stream_id,
-                                    stream_seq=item.stream_seq,
-                                    detail=f"Duplicate/out-of-order stream_seq={item.stream_seq} after {slice_prev_seq}",
-                                )
+                            a_dup = AuditAnomaly(
+                                code="STREAM_SEQ_GAP_OR_DUPLICATE",
+                                task_id=item.task_id,
+                                stream_id=stream_id,
+                                stream_seq=item.stream_seq,
+                                detail=f"Duplicate/out-of-order stream_seq={item.stream_seq} after {slice_prev_seq}",
                             )
+                            anomalies.append(a_dup)
+                            stream_anomalies_by_task.setdefault(item.task_id, []).append(a_dup)
                         elif (
                             item.stream_seq == slice_prev_seq + 1
                             and item.prev_entry_hash != slice_prev_hash
                         ):
                             stream_ok = False
-                            anomalies.append(
-                                AuditAnomaly(
-                                    code="PREV_HASH_CHAIN_BROKEN",
-                                    task_id=item.task_id,
-                                    stream_id=stream_id,
-                                    stream_seq=item.stream_seq,
-                                    detail=f"Contiguous prev_entry_hash={item.prev_entry_hash!r} != {slice_prev_hash!r}",
-                                )
+                            a_cprev = AuditAnomaly(
+                                code="PREV_HASH_CHAIN_BROKEN",
+                                task_id=item.task_id,
+                                stream_id=stream_id,
+                                stream_seq=item.stream_seq,
+                                detail=f"Contiguous prev_entry_hash={item.prev_entry_hash!r} != {slice_prev_hash!r}",
                             )
+                            anomalies.append(a_cprev)
+                            stream_anomalies_by_task.setdefault(item.task_id, []).append(a_cprev)
                     slice_prev_seq = item.stream_seq
                     slice_prev_hash = item.entry_hash
 
@@ -305,7 +324,13 @@ class CausalChainAuditor:
             rec = TaskReconstruction(task_id=task_id)
             task_reports[task_id] = rec
 
+            seen_anom_keys: Set[Tuple[str, str, int, str]] = set()
+
             def _flag(code: str, entry: AuditEntry, detail: str) -> None:
+                key = (code, entry.stream_id, entry.stream_seq, detail)
+                if key in seen_anom_keys:
+                    return
+                seen_anom_keys.add(key)
                 anom = AuditAnomaly(
                     code=code,
                     task_id=task_id,
@@ -316,8 +341,35 @@ class CausalChainAuditor:
                 rec.anomalies.append(anom)
                 anomalies.append(anom)
 
-            # 3.1 Locate ROOT_MINT anchor(s), including verified Continuations & Dual-Principal Co-Auth
-            roots = [e for e in t_entries if e.event_type == AuditEventType.ROOT_MINT]
+            # 3.1 Locate ROOT_MINT anchor(s), strictly requiring Domain Authority signatures & domain consistency
+            raw_roots = [e for e in t_entries if e.event_type == AuditEventType.ROOT_MINT]
+            roots: List[AuditEntry] = []
+            for r_cand in raw_roots:
+                try:
+                    r_sp = SpiffeId.parse(r_cand.node_spiffe_id)
+                except IdentityError:
+                    _flag(
+                        "UNAUTHORIZED_ROOT_MINT_SIGNER",
+                        r_cand,
+                        f"Malformed ROOT_MINT node_spiffe_id {r_cand.node_spiffe_id!r}",
+                    )
+                    continue
+                sub_dom = (
+                    r_cand.sub.rsplit("@", 1)[1].strip() if "@" in r_cand.sub else ""
+                )
+                if (
+                    r_cand.auth_mode != "domain_authority"
+                    or not r_sp.path.startswith("/authority/")
+                    or r_sp.trust_domain != r_cand.node_svid_or_domain
+                    or (sub_dom and sub_dom != r_cand.node_svid_or_domain)
+                ):
+                    _flag(
+                        "UNAUTHORIZED_ROOT_MINT_SIGNER",
+                        r_cand,
+                        f"ROOT_MINT emitted by unauthorized signer {r_cand.node_spiffe_id!r} (auth_mode={r_cand.auth_mode!r}, sub={r_cand.sub!r})",
+                    )
+                    continue
+                roots.append(r_cand)
             authorized_root_hashes: Set[str] = set()
             authorized_subs: Set[str] = set()
             root_entry_by_hash: Dict[str, AuditEntry] = {}
@@ -454,15 +506,18 @@ class CausalChainAuditor:
                     if existing_prod is None:
                         block_producers[e.current_block_hash] = e
 
-            verified_root_memo: Set[str] = set()
+            # Tri-state memoization (`hash -> (ok, err_code, err_detail)`) + in-place backtracking
+            # eliminates `$O(2^H)$` exponential re-exploration on broken diamond DAGs (`O(V + E)`).
+            trace_memo: Dict[str, Tuple[bool, Optional[str], Optional[str]]] = {}
 
             def _trace_all_paths_to_root(
                 start_hash: str,
                 active_stack: Set[str],
             ) -> Tuple[bool, Optional[str], Optional[str]]:
                 """Complete DFS across ALL single, Continuation, CoAuth & MultiParent branches back to ROOT_MINT."""
-                if start_hash in verified_root_memo:
-                    return True, None, None
+                cached_res = trace_memo.get(start_hash)
+                if cached_res is not None:
+                    return cached_res
                 if start_hash in active_stack:
                     return (
                         False,
@@ -477,48 +532,61 @@ class CausalChainAuditor:
                     )
                 prod = block_producers.get(start_hash)
                 if prod is None:
-                    return (
+                    res_missing = (
                         False,
                         "MISSING_OR_MODIFIED_PARENT_HOP",
                         f"Referenced block {start_hash!r} has no valid causal producer",
                     )
+                    trace_memo[start_hash] = res_missing
+                    return res_missing
 
                 if prod.event_type == AuditEventType.ROOT_MINT and prod.hop_index == 0:
                     if authorized_root_hashes and start_hash not in authorized_root_hashes:
-                        return (
+                        res_unauth = (
                             False,
                             "CORRELATION_MISMATCH",
                             f"Ancestry reached unauthorized foreign root {start_hash!r}",
                         )
-                    verified_root_memo.add(start_hash)
-                    return True, None, None
+                        trace_memo[start_hash] = res_unauth
+                        return res_unauth
+                    res_ok = (True, None, None)
+                    trace_memo[start_hash] = res_ok
+                    return res_ok
 
-                next_stack = set(active_stack)
-                next_stack.add(start_hash)
+                active_stack.add(start_hash)
+                try:
+                    if prod.multi_parent_hashes:
+                        for mph in prod.multi_parent_hashes:
+                            ok, err_code, err_detail = _trace_all_paths_to_root(
+                                mph, active_stack
+                            )
+                            if not ok:
+                                if err_code != "CAUSAL_CYCLE" and "exceeded 64 hops" not in (err_detail or ""):
+                                    trace_memo[start_hash] = (False, err_code, err_detail)
+                                return False, err_code, err_detail
+                        res_mp_ok = (True, None, None)
+                        trace_memo[start_hash] = res_mp_ok
+                        return res_mp_ok
 
-                if prod.multi_parent_hashes:
-                    for mph in prod.multi_parent_hashes:
-                        ok, err_code, err_detail = _trace_all_paths_to_root(
-                            mph, next_stack
+                    if not prod.parent_block_hash:
+                        res_nop = (
+                            False,
+                            "MISSING_OR_MODIFIED_PARENT_HOP",
+                            f"Non-root block {start_hash!r} missing parent_block_hash",
                         )
-                        if not ok:
-                            return False, err_code, err_detail
-                    verified_root_memo.add(start_hash)
-                    return True, None, None
+                        trace_memo[start_hash] = res_nop
+                        return res_nop
 
-                if not prod.parent_block_hash:
-                    return (
-                        False,
-                        "MISSING_OR_MODIFIED_PARENT_HOP",
-                        f"Non-root block {start_hash!r} missing parent_block_hash",
+                    ok, err_code, err_detail = _trace_all_paths_to_root(
+                        prod.parent_block_hash, active_stack
                     )
-
-                ok, err_code, err_detail = _trace_all_paths_to_root(
-                    prod.parent_block_hash, next_stack
-                )
-                if ok:
-                    verified_root_memo.add(start_hash)
-                return ok, err_code, err_detail
+                    if ok:
+                        trace_memo[start_hash] = (True, None, None)
+                    elif err_code != "CAUSAL_CYCLE" and "exceeded 64 hops" not in (err_detail or ""):
+                        trace_memo[start_hash] = (False, err_code, err_detail)
+                    return ok, err_code, err_detail
+                finally:
+                    active_stack.discard(start_hash)
 
             # 3.3 Check every entry for task correlation, lineage prefix, parent causal link, and lattice monotonicity
             observed_paths: Set[str] = set()
@@ -707,20 +775,35 @@ class CausalChainAuditor:
                     else:
                         try:
                             raw_sr_ts = e.receipt_payload.get("timestamp", e.timestamp)
-                            sr, embedded_tok = SkipLevelReceipt.from_dict_and_verify(
-                                e.receipt_payload,
-                                self.trust_resolver,
-                                now=raw_sr_ts,
-                            )
-                            self._chain_verifier.verify_single_chain_full(
-                                embedded_tok,
-                                now=sr.timestamp,
-                                check_revocation=False,
-                            )
                             if (
-                                sr.task_id != task_id
-                                or sr.target_ancestor_spiffe_id != e.node_spiffe_id
+                                "compact_lineage_token" in e.receipt_payload
+                                and "result_payload" in e.receipt_payload
                             ):
+                                sr, embedded_tok = SkipLevelReceipt.from_dict_and_verify(
+                                    e.receipt_payload,
+                                    self.trust_resolver,
+                                    now=raw_sr_ts,
+                                )
+                                self._chain_verifier.verify_single_chain_full(
+                                    embedded_tok,
+                                    now=sr.timestamp,
+                                    check_revocation=False,
+                                )
+                                sr_task_id = sr.task_id
+                                sr_target = sr.target_ancestor_spiffe_id
+                                sr_root_hash = embedded_tok.root_block_hash
+                                sr_sub = embedded_tok.sub
+                            else:
+                                sr_core = SkipLevelReceipt.verify_audit_dict(
+                                    e.receipt_payload,
+                                    self.trust_resolver,
+                                    now=raw_sr_ts,
+                                )
+                                sr_task_id = str(sr_core["task_id"])
+                                sr_target = str(sr_core["target_ancestor_spiffe_id"])
+                                sr_root_hash = str(sr_core["lineage_root_block_hash"])
+                                sr_sub = str(sr_core["lineage_sub"])
+                            if sr_task_id != task_id or sr_target != e.node_spiffe_id:
                                 _flag(
                                     "ILLEGAL_SKIP_LEVEL_SPOOF",
                                     e,
@@ -728,9 +811,9 @@ class CausalChainAuditor:
                                 )
                             elif (
                                 not authorized_root_hashes
-                                or embedded_tok.root_block_hash not in authorized_root_hashes
+                                or sr_root_hash not in authorized_root_hashes
                                 or not authorized_subs
-                                or embedded_tok.sub not in authorized_subs
+                                or sr_sub not in authorized_subs
                             ):
                                 _flag(
                                     "ILLEGAL_SKIP_LEVEL_SPOOF",
@@ -745,10 +828,17 @@ class CausalChainAuditor:
                             _flag("ILLEGAL_SKIP_LEVEL_SPOOF", e, str(exc))
 
             rec.lineage_paths_observed = sorted(observed_paths)
-            task_stream_anoms = [
-                a for a in anomalies if a.task_id == task_id and a not in rec.anomalies
-            ]
-            rec.anomalies.extend(task_stream_anoms)
+            for a in stream_anomalies_by_task.get(task_id, ()):
+                key_a = (a.code, a.stream_id, a.stream_seq, a.detail)
+                if key_a not in seen_anom_keys:
+                    seen_anom_keys.add(key_a)
+                    rec.anomalies.append(a)
+            for a in anomalies:
+                if a.task_id == task_id:
+                    key_a = (a.code, a.stream_id, a.stream_seq, a.detail)
+                    if key_a not in seen_anom_keys:
+                        seen_anom_keys.add(key_a)
+                        rec.anomalies.append(a)
             rec.reconstructed_complete = (
                 len(roots) >= 1 and len(authorized_root_hashes) >= 1 and len(rec.anomalies) == 0
             )

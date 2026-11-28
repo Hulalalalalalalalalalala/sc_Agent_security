@@ -62,7 +62,9 @@ PI_LLM_MODEL="${LCT_PI_LLM_MODEL:-qwen2.5:3b}"
 WITH_PI_AGENT="false"
 KEYCLOAK_IMAGE="${LCT_KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.5.2}"
 STS_ENGINE="auto"
-DELEGATION_MODE="dual"
+DELEGATION_MODE="lct"
+ENABLE_FAULT_INJECTION="false"
+LLM_API_KEY_FILE=""
 TOPOLOGY="travel"
 REGISTRY_MODE="federated"
 AUDIT_MODE=""
@@ -71,6 +73,7 @@ AUTO_PIN_LOCAL="true"
 WAIT_ALL_READY="false"
 SKIP_PREFLIGHT="false"
 REGENERATE_CA="false"
+RECREATE_CLUSTER="false"
 
 usage() {
   cat <<'EOF'
@@ -81,7 +84,8 @@ Usage:
     [--advertise-ip <LAN_IPv4>] \
     [--discover mdns] \
     [--sts-engine auto|keycloak|lightweight|none] [--with-keycloak] \
-    [--delegation-mode dual|lct|oauth_centralized|oauth_federated] \
+    [--delegation-mode lct|dual|oauth_centralized|oauth_federated] \
+    [--enable-fault-injection] [--llm-api-key-file <file>] [--recreate] \
     [--topology travel|workspace] [--registry-mode federated|centralized] \
     [--with-pi-agent] [--pi-agent-image lineage-pi-agent:m11] [--pi-llm-model qwen2.5:3b] \
     [--audit-mode centralized|decentralized] \
@@ -104,6 +108,10 @@ while [[ $# -gt 0 ]]; do
     --without-keycloak) STS_ENGINE="lightweight"; shift ;;
     --keycloak-image) KEYCLOAK_IMAGE="${2:-}"; shift 2 ;;
     --delegation-mode) DELEGATION_MODE="${2:-}"; shift 2 ;;
+    --enable-fault-injection) ENABLE_FAULT_INJECTION="true"; shift ;;
+    --disable-fault-injection) ENABLE_FAULT_INJECTION="false"; shift ;;
+    --llm-api-key-file) LLM_API_KEY_FILE="${2:-}"; shift 2 ;;
+    --recreate) RECREATE_CLUSTER="true"; shift ;;
     --topology) TOPOLOGY="${2:-}"; shift 2 ;;
     --registry-mode) REGISTRY_MODE="${2:-}"; shift 2 ;;
     --with-pi-agent) WITH_PI_AGENT="true"; shift ;;
@@ -133,15 +141,20 @@ if [[ -z "${ROLES_SPEC}" ]]; then
   exit 2
 fi
 
+if [[ "${WITH_PI_AGENT}" == "true" && "${TOPOLOGY}" != "workspace" ]]; then
+  echo "ERROR: --with-pi-agent requires --topology workspace (current: --topology ${TOPOLOGY})." >&2
+  exit 2
+fi
+
 PY_BIN="$(resolve_python)"
 ROLES_LIST="$("${PY_BIN}" -m lineage.multihost.config_gen parse-roles --roles "${ROLES_SPEC}")"
 
 restore_kube_context() {
   local orig="${1:-}"
-  if kubectl config get-contexts -o name 2>/dev/null | grep -qx "kind-agent-identity-lab"; then
-    kubectl config use-context "kind-agent-identity-lab" >/dev/null 2>&1 || true
-  elif [[ -n "${orig}" ]] && kubectl config get-contexts -o name 2>/dev/null | grep -qx "${orig}"; then
+  if [[ -n "${orig}" && "${orig}" != kind-lctmh-* ]] && kubectl config get-contexts -o name 2>/dev/null | grep -qx "${orig}"; then
     kubectl config use-context "${orig}" >/dev/null 2>&1 || true
+  elif kubectl config get-contexts -o name 2>/dev/null | grep -qx "kind-agent-identity-lab"; then
+    kubectl config use-context "kind-agent-identity-lab" >/dev/null 2>&1 || true
   fi
 }
 
@@ -149,7 +162,13 @@ ORIG_KUBE_CTX="$(kubectl config current-context 2>/dev/null || true)"
 trap 'restore_kube_context "${ORIG_KUBE_CTX}"' EXIT
 
 if [[ "${SKIP_PREFLIGHT}" != "true" ]]; then
-  PF_ARGS=(--roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --llm-url "${LLM_URL}" --llm-model "${LLM_MODEL}")
+  PF_ARGS=(--roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" --llm-url "${LLM_URL}" --llm-model "${LLM_MODEL}")
+  if [[ "${WITH_PI_AGENT}" == "true" ]]; then
+    PF_ARGS+=(--with-pi-agent --pi-llm-model "${PI_LLM_MODEL}")
+  fi
+  if [[ -n "${LLM_API_KEY_FILE}" ]]; then
+    PF_ARGS+=(--llm-api-key-file "${LLM_API_KEY_FILE}")
+  fi
   if [[ -n "${ADVERTISE_IP}" ]]; then
     PF_ARGS+=(--advertise-ip "${ADVERTISE_IP}")
   fi
@@ -170,7 +189,11 @@ PI_GEN_FLAGS=()
 if [[ "${WITH_PI_AGENT}" == "true" ]]; then
   PI_GEN_FLAGS=(--with-pi-agent)
 fi
-ALLOC_ARGS=(allocate-ports --roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --check-host-free ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"})
+FAULT_GEN_FLAGS=()
+if [[ "${ENABLE_FAULT_INJECTION}" == "true" ]]; then
+  FAULT_GEN_FLAGS=(--enable-fault-injection)
+fi
+ALLOC_ARGS=(allocate-ports --roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" --check-host-free ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"})
 if [[ -n "${BASE_PORT}" ]]; then
   ALLOC_ARGS+=(--base-port "${BASE_PORT}")
 fi
@@ -188,8 +211,18 @@ else
   DOCKER_BASE_IMG="python:3.12-slim"
 fi
 echo "[deploy] Building image '${IMAGE_TAG}' (BASE_IMAGE=${DOCKER_BASE_IMG})..."
-docker build --build-arg "BASE_IMAGE=${DOCKER_BASE_IMG}" \
-  -f "${LINEAGE_DIR}/k8s/Dockerfile" -t "${IMAGE_TAG}" "${REPO_ROOT}" >/dev/null
+if ! docker build --build-arg "BASE_IMAGE=${DOCKER_BASE_IMG}" \
+  -f "${LINEAGE_DIR}/k8s/Dockerfile" -t "${IMAGE_TAG}" "${REPO_ROOT}" >/dev/null 2>&1; then
+  LCT_DOCKER_PROXY_ARGS=()
+  if [[ -n "${HTTPS_PROXY:-}" ]]; then
+    LCT_BUILD_PROXY="${HTTPS_PROXY//127.0.0.1/host.docker.internal}"
+    LCT_BUILD_PROXY="${LCT_BUILD_PROXY//localhost/host.docker.internal}"
+    LCT_DOCKER_PROXY_ARGS=(--build-arg "HTTP_PROXY=${LCT_BUILD_PROXY}" --build-arg "HTTPS_PROXY=${LCT_BUILD_PROXY}")
+  fi
+  docker build --build-arg "BASE_IMAGE=${DOCKER_BASE_IMG}" \
+    ${LCT_DOCKER_PROXY_ARGS[@]+"${LCT_DOCKER_PROXY_ARGS[@]}"} \
+    -f "${LINEAGE_DIR}/k8s/Dockerfile" -t "${IMAGE_TAG}" "${REPO_ROOT}" >/dev/null
+fi
 
 if [[ "${WITH_PI_AGENT}" == "true" ]] && echo " ${ROLES_LIST} " | grep -q " alpha "; then
   echo "[deploy] Building real open-source Pi agent image '${PI_IMAGE_TAG}' (@mariozechner/pi-agent-core)..."
@@ -271,10 +304,32 @@ for r in ${ROLES_LIST}; do
   RESOLVED_STS_MAP+=("${r}=${r_sts_eng}")
   role_ports_j="$("${PY_BIN}" -c "import json,sys; print(json.dumps(json.loads(sys.argv[1])[sys.argv[2]]))" "${ALL_ROLE_PORTS_JSON}" "${r}")"
   if kind get clusters 2>/dev/null | grep -qx "${cname}"; then
-    echo "[deploy] Kind cluster '${cname}' already exists; reusing."
+    if [[ "${RECREATE_CLUSTER}" == "true" ]]; then
+      echo "[deploy] Recreating existing Kind cluster '${cname}' (--recreate)..."
+      kind delete cluster --name "${cname}"
+      "${PY_BIN}" -m lineage.multihost.config_gen kind-config --role "${r}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} --ports-json "${role_ports_j}" | \
+        kind create cluster --name "${cname}" ${KIND_IMG_ARGS[@]+"${KIND_IMG_ARGS[@]}"} --config -
+    else
+      if ! "${PY_BIN}" - "${r}" "${role_ports_j}" <<'PYEOF'
+import json, sys
+from lineage.multihost.config_gen import read_kind_node_published_ports
+role, wanted_raw = sys.argv[1], sys.argv[2]
+wanted = {str(k): int(v) for k, v in json.loads(wanted_raw).items()}
+pub = set(read_kind_node_published_ports(role) or [])
+missing = {slot: p for slot, p in wanted.items() if p not in pub}
+if missing:
+    print(f"[FAIL] Existing Kind cluster 'lctmh-{role}' is missing host extraPortMappings for {missing} (topology/flags changed!).", file=sys.stderr)
+    print(f"       Re-run with '--recreate' or run 'bash lineage/scripts/multihost.sh teardown --roles {role}' first.", file=sys.stderr)
+    sys.exit(2)
+PYEOF
+      then
+        exit 2
+      fi
+      echo "[deploy] Kind cluster '${cname}' already exists with compatible extraPortMappings; reusing."
+    fi
   else
     echo "[deploy] Creating Kind cluster '${cname}' with local extraPortMappings (${role_ports_j})..."
-    "${PY_BIN}" -m lineage.multihost.config_gen kind-config --role "${r}" --topology "${TOPOLOGY}" ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} --ports-json "${role_ports_j}" | \
+    "${PY_BIN}" -m lineage.multihost.config_gen kind-config --role "${r}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} --ports-json "${role_ports_j}" | \
       kind create cluster --name "${cname}" ${KIND_IMG_ARGS[@]+"${KIND_IMG_ARGS[@]}"} --config -
   fi
   restore_kube_context "${ORIG_KUBE_CTX}"
@@ -330,6 +385,14 @@ for r in ${ROLES_LIST}; do
   fi
   "${PY_BIN}" -m lineage.multihost.config_gen "${oauth_sec_args[@]}" >/dev/null
 
+  if [[ -n "${LLM_API_KEY_FILE}" || -n "${LCT_LLM_API_KEY:-}" || -n "${LLM_API_KEY:-}" ]]; then
+    llm_sec_args=(ensure-llm-secret --role "${r}")
+    if [[ -n "${LLM_API_KEY_FILE}" ]]; then
+      llm_sec_args+=(--llm-api-key-file "${LLM_API_KEY_FILE}")
+    fi
+    LCT_LLM_API_KEY="${LCT_LLM_API_KEY:-${LLM_API_KEY:-}}" "${PY_BIN}" -m lineage.multihost.config_gen "${llm_sec_args[@]}" >/dev/null
+  fi
+
   skip_cm_flag=()
   if kubectl --context "${ctx}" -n "${ns}" get configmap lct-trust-anchors >/dev/null 2>&1; then
     skip_cm_flag=(--skip-configmap)
@@ -342,7 +405,7 @@ for r in ${ROLES_LIST}; do
   if [[ -n "${AUDIT_MODE}" ]]; then
     audit_flag=(--audit-mode "${AUDIT_MODE}")
   fi
-  echo "[deploy] Applying identity-addressed manifests for role '${r}' (ns=${ns}, topology=${TOPOLOGY}, registry=${REGISTRY_MODE}, sts=${r_sts_eng}, mode=${DELEGATION_MODE}, svid_ttl=${SVID_TTL}s)..."
+  echo "[deploy] Applying identity-addressed manifests for role '${r}' (ns=${ns}, topology=${TOPOLOGY}, registry=${REGISTRY_MODE}, sts=${r_sts_eng}, mode=${DELEGATION_MODE}, fault_inj=${ENABLE_FAULT_INJECTION}, svid_ttl=${SVID_TTL}s)..."
   "${PY_BIN}" -m lineage.multihost.config_gen render-manifest \
     --role "${r}" \
     --image "${IMAGE_TAG}" \
@@ -352,6 +415,7 @@ for r in ${ROLES_LIST}; do
     --sts-engine "${r_sts_eng}" \
     --keycloak-image "${KEYCLOAK_IMAGE}" \
     --delegation-mode "${DELEGATION_MODE}" \
+    ${FAULT_GEN_FLAGS[@]+"${FAULT_GEN_FLAGS[@]}"} \
     --topology "${TOPOLOGY}" \
     --registry-mode "${REGISTRY_MODE}" \
     ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} \
@@ -443,26 +507,8 @@ if [[ -n "${ANCHORS_OUTPUT}" ]]; then
   echo "[deploy] Wrote local trust anchor line(s) to ${ANCHORS_OUTPUT}"
 fi
 
-if [[ "${WAIT_ALL_READY}" == "true" ]]; then
-  echo "[deploy] Waiting for all Deployments across (${ROLES_LIST}) to reach full Ready state..."
-  for r in ${ROLES_LIST}; do
-    ctx="kind-lctmh-${r}"
-    ns="lineage-${r}"
-    kubectl --context "${ctx}" -n "${ns}" wait --for=condition=Available deployment --all --timeout=240s >/dev/null
-  done
-fi
-
-echo ""
-echo "============================================================================"
-echo " LCT Identity-Addressed Deployment Summary (Roles: ${ROLES_LIST})"
-echo "============================================================================"
-for r in ${ROLES_LIST}; do
-  ctx="kind-lctmh-${r}"
-  ns="lineage-${r}"
-  echo "--- Cluster: lctmh-${r} (namespace: ${ns}) ---"
-  kubectl --context "${ctx}" -n "${ns}" get pods -o wide
-done
-
+# Print shareable seed endpoints & trust anchors BEFORE `--wait-all-ready` so cross-machine
+# operators never deadlock waiting for peer anchors to be exchanged (`[P0-3]`).
 echo ""
 echo "============================================================================"
 echo " Shareable Seed Endpoint(s) & Domain Trust Anchor(s) for Peer Machines:"
@@ -491,5 +537,42 @@ for anc_entry in "${ANCHOR_LINES[@]}"; do
   td="${anc_entry%% *}"
   anc_val="${anc_entry#* }"
   echo "    -> Peer pin command: bash lineage/scripts/multihost.sh trust add ${td} ${anc_val}"
+done
+echo "============================================================================"
+
+if [[ "${WAIT_ALL_READY}" == "true" ]]; then
+  for r in ${ROLES_LIST}; do
+    ctx="kind-lctmh-${r}"
+    ns="lineage-${r}"
+    pinned_cnt="$("${PY_BIN}" - "${ctx}" "${ns}" <<'PYEOF'
+import json, subprocess, sys
+p = subprocess.run(["kubectl", "--context", sys.argv[1], "-n", sys.argv[2], "get", "cm", "lct-trust-anchors", "-o", "json"], capture_output=True, text=True)
+if p.returncode != 0 or not p.stdout.strip():
+    print(0)
+else:
+    data = json.loads(p.stdout).get("data") or {}
+    pins = [k for k in data.keys() if not str(k).startswith("_")]
+    print(len(pins))
+PYEOF
+)"
+    if [[ "${r}" != "audit" && "${pinned_cnt}" -lt 2 ]]; then
+      echo "[deploy] NOTE (${ctx}): Local CA & STS are Ready (${pinned_cnt} domain pinned in lct-trust-anchors)."
+      echo "         Skipping peer-dependent workload wait until peer machine trust anchors & seeds are pinned via 'multihost.sh trust add' / 'seeds add'."
+    else
+      echo "[deploy] Waiting for all Deployments in ${ctx}/${ns} to reach full Ready state..."
+      kubectl --context "${ctx}" -n "${ns}" wait --for=condition=Available deployment --all --timeout=240s >/dev/null
+    fi
+  done
+fi
+
+echo ""
+echo "============================================================================"
+echo " LCT Identity-Addressed Deployment Summary (Roles: ${ROLES_LIST})"
+echo "============================================================================"
+for r in ${ROLES_LIST}; do
+  ctx="kind-lctmh-${r}"
+  ns="lineage-${r}"
+  echo "--- Cluster: lctmh-${r} (namespace: ${ns}) ---"
+  kubectl --context "${ctx}" -n "${ns}" get pods -o wide
 done
 echo "============================================================================"

@@ -79,6 +79,19 @@ _VIRTUAL_WIN_ADAPTER_KEYWORDS: Tuple[str, ...] = (
     "quickq",
     "clash",
     "sing-box",
+    "sangfor",
+    "easyconnect",
+    "cisco",
+    "anyconnect",
+    "mihomo",
+    "v2ray",
+    "openvpn",
+    "radmin",
+    "hamachi",
+    "warp",
+    "cloudflare",
+    "nordlynx",
+    "mullvad",
 )
 
 _VIRTUAL_LINUX_IFACE_PREFIXES: Tuple[str, ...] = (
@@ -103,8 +116,19 @@ _VIRTUAL_LINUX_IFACE_PREFIXES: Tuple[str, ...] = (
 def default_state_dir() -> Path:
     env_dir = os.environ.get("LCT_LOCATOR_STATE_DIR", "").strip()
     if env_dir:
-        return Path(env_dir)
-    return Path(tempfile.gettempdir()) / "lct-locator-agent"
+        sdir = Path(env_dir)
+    else:
+        sdir = Path.home() / ".cache" / "lct-locator-agent"
+    return sdir
+
+
+def _ensure_secure_state_dir(sdir: Path) -> Path:
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(sdir, 0o700)
+    except OSError:
+        pass
+    return sdir
 
 
 def is_wsl2_environment(proc_version_text: Optional[str] = None) -> bool:
@@ -134,7 +158,7 @@ def parse_windows_powershell_lan_ips(
     allowed_cidrs: Optional[Iterable[str] | str] = None,
 ) -> List[str]:
     """Parse JSON or `InterfaceAlias|IPAddress` lines emitted by `powershell.exe` route query."""
-    text = (output_text or "").strip()
+    text = (output_text or "").lstrip("\ufeff").strip()
     if not text:
         return []
     results: List[str] = []
@@ -199,18 +223,24 @@ def parse_windows_ipconfig_lan_ips(
     ipconfig_text: str,
     allowed_cidrs: Optional[Iterable[str] | str] = None,
 ) -> List[str]:
-    """Parse `ipconfig.exe [/all]` (English or localized) selecting physical adapters with a Default Gateway."""
-    if not ipconfig_text:
+    """Parse `ipconfig.exe [/all]` (English or localized) selecting physical adapters with an IPv4 Default Gateway."""
+    clean_text = (ipconfig_text or "").lstrip("\ufeff")
+    if not clean_text:
         return []
     sections: List[Tuple[str, List[str]]] = []
     cur_header = ""
     cur_lines: List[str] = []
-    for raw_ln in ipconfig_text.splitlines():
+    for raw_ln in clean_text.splitlines():
         ln = raw_ln.rstrip("\r")
-        if ln and not ln.startswith((" ", "\t")) and ln.endswith(":"):
+        ln_trimmed_right = ln.rstrip(" \t")
+        if (
+            ln_trimmed_right
+            and not ln.startswith((" ", "\t"))
+            and ln_trimmed_right.endswith((":", "："))
+        ):
             if cur_header or cur_lines:
                 sections.append((cur_header, cur_lines))
-            cur_header = ln[:-1].strip()
+            cur_header = ln_trimmed_right[:-1].strip()
             cur_lines = []
         else:
             cur_lines.append(ln)
@@ -220,6 +250,7 @@ def parse_windows_ipconfig_lan_ips(
     gateway_ips: List[str] = []
     fallback_ips: List[str] = []
     ipv4_re = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
+    colon_split_re = re.compile(r"[:：]")
 
     for header, lines in sections:
         if _is_virtual_windows_adapter_name(header):
@@ -228,7 +259,8 @@ def parse_windows_ipconfig_lan_ips(
         for line in lines:
             low_desc = line.strip().lower()
             if low_desc.startswith("description") or "描述" in low_desc:
-                desc_val = line.split(":", 1)[1].strip() if ":" in line else line
+                parts_d = colon_split_re.split(line, maxsplit=1)
+                desc_val = parts_d[1].strip() if len(parts_d) > 1 else line
                 if _is_virtual_windows_adapter_name(desc_val):
                     is_virtual_desc = True
                     break
@@ -248,13 +280,27 @@ def parse_windows_ipconfig_lan_ips(
                     except LocatorError:
                         continue
             if "default gateway" in low or "默认网关" in low:
-                tail = line.split(":", 1)[1].strip() if ":" in line else ""
-                if tail and any(ch.isdigit() for ch in tail):
+                parts_gw = colon_split_re.split(line, maxsplit=1)
+                tail = parts_gw[1].strip() if len(parts_gw) > 1 else ""
+                if tail and ipv4_re.search(tail):
                     has_gateway = True
-                elif idx + 1 < len(lines) and ":" not in lines[idx + 1]:
-                    nxt = lines[idx + 1].strip()
-                    if nxt and any(ch.isdigit() for ch in nxt):
-                        has_gateway = True
+                else:
+                    # Scan continuation lines under Default Gateway (e.g. IPv6 fe80:: followed by IPv4 gateway)
+                    look_idx = idx + 1
+                    while look_idx < len(lines):
+                        nxt_raw = lines[look_idx]
+                        if colon_split_re.search(nxt_raw.split(".", 1)[0]) and not nxt_raw.strip().startswith("fe80"):
+                            if ":" in nxt_raw and not ipv4_re.search(nxt_raw):
+                                look_idx += 1
+                                continue
+                            if "：" in nxt_raw or (":" in nxt_raw and not ipv4_re.search(nxt_raw)):
+                                break
+                        if ipv4_re.search(nxt_raw):
+                            has_gateway = True
+                            break
+                        if not nxt_raw.strip():
+                            break
+                        look_idx += 1
         if has_gateway:
             for ip in found_v4:
                 if ip not in gateway_ips:
@@ -270,9 +316,24 @@ def parse_windows_ipconfig_lan_ips(
     return fallback_ips
 
 
+_WSL2_HOST_IP_CACHE: Dict[str, Tuple[float, List[Tuple[str, int, str]]]] = {}
+_WSL2_HOST_IP_CACHE_TTL_SEC = 15.0
+
+
 def _detect_wsl2_windows_host_ips(
     allowed_cidrs: Optional[Iterable[str] | str] = None,
 ) -> List[Tuple[str, int, str]]:
+    cidr_key = (
+        allowed_cidrs
+        if isinstance(allowed_cidrs, str)
+        else ",".join(str(c) for c in (allowed_cidrs or ()))
+    )
+    cache_key = f"{id(subprocess.run)}:{cidr_key}"
+    now_ts = time.monotonic()
+    cached = _WSL2_HOST_IP_CACHE.get(cache_key)
+    if cached is not None and (now_ts - cached[0]) < _WSL2_HOST_IP_CACHE_TTL_SEC:
+        return list(cached[1])
+
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | "
@@ -296,7 +357,9 @@ def _detect_wsl2_windows_host_ips(
             if proc.returncode == 0 and ps_out.strip():
                 ips = parse_windows_powershell_lan_ips(ps_out, allowed_cidrs=allowed_cidrs)
                 if ips:
-                    return [(ip, 10 + i * 10, "wsl2-powershell-host-lan") for i, ip in enumerate(ips)]
+                    found = [(ip, 10 + i * 10, "wsl2-powershell-host-lan") for i, ip in enumerate(ips)]
+                    _WSL2_HOST_IP_CACHE[cache_key] = (now_ts, found)
+                    return list(found)
         except Exception:
             continue
 
@@ -314,9 +377,12 @@ def _detect_wsl2_windows_host_ips(
                     continue
                 ips = parse_windows_ipconfig_lan_ips(raw_out, allowed_cidrs=allowed_cidrs)
                 if ips:
-                    return [(ip, 10 + i * 10, "wsl2-ipconfig-host-lan") for i, ip in enumerate(ips)]
+                    found = [(ip, 10 + i * 10, "wsl2-ipconfig-host-lan") for i, ip in enumerate(ips)]
+                    _WSL2_HOST_IP_CACHE[cache_key] = (now_ts, found)
+                    return list(found)
             except Exception:
                 continue
+
     return []
 
 
@@ -585,7 +651,7 @@ def load_role_overrides(state_dir: Path) -> Dict[str, List[str]]:
 
 
 def save_role_overrides(state_dir: Path, overrides: Mapping[str, List[str]]) -> None:
-    state_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_secure_state_dir(state_dir)
     f = state_dir / "role_overrides.json"
     f.write_text(json.dumps(dict(overrides), indent=2) + "\n", encoding="utf-8")
 
@@ -597,8 +663,7 @@ def sync_clusters_once(
     state_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Reconcile `lct-node-locator` and `lct-learned-descriptors` across active local clusters."""
-    sdir = state_dir or default_state_dir()
-    sdir.mkdir(parents=True, exist_ok=True)
+    sdir = _ensure_secure_state_dir(state_dir or default_state_dir())
     role_overrides = load_role_overrides(sdir)
     active_roles = discover_local_active_roles(roles)
     report: Dict[str, Any] = {"roles": {}}
@@ -740,6 +805,31 @@ def append_seed_to_local_clusters(
     return updated_roles
 
 
+def _pid_is_locator_agent(pid: int) -> bool:
+    """Verify `pid` is actually a `locator_agent` / `locator-agent` Python process before signaling."""
+    if pid <= 1:
+        return False
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.is_file():
+        try:
+            raw = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+            return "locator_agent" in raw or "locator-agent" in raw
+        except OSError:
+            pass
+    try:
+        ps = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if ps.returncode == 0 and ps.stdout:
+            return "locator_agent" in ps.stdout or "locator-agent" in ps.stdout
+    except Exception:
+        pass
+    return False
+
+
 def stop_running_daemon(state_dir: Optional[Path] = None) -> bool:
     sdir = state_dir or default_state_dir()
     pid_file = sdir / "locator-agent.pid"
@@ -747,14 +837,15 @@ def stop_running_daemon(state_dir: Optional[Path] = None) -> bool:
     if pid_file.is_file():
         try:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(25):
-                try:
-                    os.kill(pid, 0)
-                    time.sleep(0.1)
-                except ProcessLookupError:
-                    break
-            stopped = True
+            if _pid_is_locator_agent(pid):
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(25):
+                    try:
+                        os.kill(pid, 0)
+                        time.sleep(0.1)
+                    except ProcessLookupError:
+                        break
+                stopped = True
         except Exception:
             pass
         try:
@@ -776,8 +867,7 @@ def start_background_daemon(
     allowed_cidrs: str = "",
     state_dir: Optional[Path] = None,
 ) -> int:
-    sdir = state_dir or default_state_dir()
-    sdir.mkdir(parents=True, exist_ok=True)
+    sdir = _ensure_secure_state_dir(state_dir or default_state_dir())
 
     # Persist per-role advertise_ip override (or clear stale override when deploying without --advertise-ip)
     target_roles = [
@@ -804,21 +894,25 @@ def start_background_daemon(
                 ovrs.pop(r, None)
         save_role_overrides(sdir, ovrs)
 
+    # Run synchronous reconciliation FIRST so ConfigMap/lct-node-locator is populated immediately!
+    sync_clusters_once(
+        roles=None,
+        global_advertise_ip=(advertise_ip if not target_roles and advertise_ip else None),
+        allowed_cidrs=allowed_cidrs or None,
+        state_dir=sdir,
+    )
+
     pid_file = sdir / "locator-agent.pid"
     if pid_file.is_file():
         try:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(old_pid, 0)
-            if not discover_mode:
-                sync_clusters_once(
-                    roles=None,
-                    allowed_cidrs=allowed_cidrs or None,
-                    state_dir=sdir,
-                )
-                return old_pid
-            # Restart daemon if --discover mode was explicitly requested
-            os.kill(old_pid, signal.SIGTERM)
-            time.sleep(0.2)
+            if _pid_is_locator_agent(old_pid):
+                os.kill(old_pid, 0)
+                if not discover_mode:
+                    return old_pid
+                # Restart daemon if --discover mode was explicitly requested
+                os.kill(old_pid, signal.SIGTERM)
+                time.sleep(0.2)
         except Exception:
             pass
         pid_file.unlink(missing_ok=True)
@@ -840,6 +934,11 @@ def start_background_daemon(
     if allowed_cidrs:
         cmd.extend(["--allowed-cidrs", allowed_cidrs])
 
+    repo_root = str(Path(__file__).resolve().parents[2])
+    child_env = dict(os.environ)
+    cur_pp = child_env.get("PYTHONPATH", "").strip()
+    child_env["PYTHONPATH"] = f"{repo_root}:{cur_pp}" if cur_pp else repo_root
+
     log_path = sdir / "locator-agent.log"
     with open(log_path, "a", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
@@ -847,6 +946,7 @@ def start_background_daemon(
             stdout=log_fh,
             stderr=log_fh,
             stdin=subprocess.DEVNULL,
+            env=child_env,
             start_new_session=True,
         )
     pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
@@ -962,12 +1062,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             discover_mode=args.discover,
             interval_sec=args.interval,
             allowed_cidrs=args.allowed_cidrs,
-            state_dir=sdir,
-        )
-        # Run synchronous pass so ConfigMaps exist immediately before deploy continues
-        sync_clusters_once(
-            roles=None,
-            allowed_cidrs=cidrs,
             state_dir=sdir,
         )
         print(json.dumps({"daemon_pid": pid, "state_dir": str(sdir)}))

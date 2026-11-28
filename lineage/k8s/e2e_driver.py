@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from lineage.a2a import A2AClient, Message, TaskState
-from lineage.audit import AuditCollectorClient, CausalChainAuditor
+from lineage.audit import AuditCollectorClient, CausalChainAuditor, build_audit_query_headers
 from lineage.common.crypto import KeyPair, redact_sensitive, sha256_hex
 from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
 from lineage.common.locators import ServiceLocator
@@ -560,8 +560,7 @@ class GatewaySession:
             sts_origins=sts_origins,
             subject_token=subject_token,
             target_audience=card.spiffe_id,
-            caller_spiffe_id=self.identity.spiffe_id,
-            caller_workload_svid=self.identity.workload_svid,
+            caller_identity=self.identity,
             client_id="lct-gateway",
         )
         url = f"{card.endpoint.rstrip('/')}{path}"
@@ -862,12 +861,24 @@ def run_scenario_1(gw: GatewaySession, run_id: str) -> Dict[str, Any]:
     assert isinstance(raw_card_v1["skills"][0], dict)
     assert raw_card_compat["protocolVersion"] == "1.0"
 
-    # 4. Verify Ollama `qwen2.5:3b` model endpoint inside Pod
-    models_resp = httpx.get(f"{OLLAMA_URL}/models", timeout=10.0)
+    # 4. Verify configured LLM model endpoint inside Pod (local Ollama or OpenAI-compatible cloud API)
+    want_llm_model = (os.environ.get("LLM_MODEL") or "qwen2.5:3b").strip()
+    llm_api_key = (os.environ.get("LLM_API_KEY") or "").strip()
+    if not llm_api_key:
+        key_file = (os.environ.get("LLM_API_KEY_FILE") or "").strip()
+        if key_file and os.path.isfile(key_file):
+            with open(key_file, "r", encoding="utf-8") as kfh:
+                llm_api_key = kfh.read().strip()
+    llm_hdrs = {"Authorization": f"Bearer {llm_api_key}"} if llm_api_key else {}
+    models_resp = httpx.get(
+        f"{OLLAMA_URL}/models", headers=llm_hdrs, timeout=10.0, trust_env=False
+    )
     models_resp.raise_for_status()
-    model_ids = [m.get("id") for m in models_resp.json().get("data", [])]
-    if "qwen2.5:3b" not in model_ids:
-        raise AssertionError(f"qwen2.5:3b not found in Ollama models: {model_ids}")
+    model_ids = [str(m.get("id") or "") for m in (models_resp.json().get("data") or [])]
+    if want_llm_model not in model_ids and f"{want_llm_model}:latest" not in model_ids:
+        raise AssertionError(
+            f"Configured LLM_MODEL={want_llm_model!r} not found in /models: {model_ids}"
+        )
 
     # 5. Verify cross-domain signed AgentCards converged in `alpha-directory` via federation peering!
     expected_min_cards = 7 if gw.identity_addressing else 5
@@ -1195,10 +1206,15 @@ def run_scenario_3a(gw: GatewaySession, run_id: str) -> Dict[str, Any]:
 
 
 def run_scenario_3b(
-    gw: GatewaySession, run_id: str, self_pod_ip: str, sync_marker_file: str
+    gw: GatewaySession,
+    run_id: str,
+    self_pod_ip: str,
+    sync_marker_file: str,
+    operator_timeout_sec: float = 45.0,
 ) -> Dict[str, Any]:
     leaf_arrived = threading.Event()
     sync_token = secrets.token_urlsafe(24)
+    wait_window = max(18.0, float(operator_timeout_sec))
     hp_card: Optional[AgentCard] = (
         gw.resolve_agent_card(
             skill="travel.hotel", contains_spiffe="primary", only_healthy=False
@@ -1216,7 +1232,7 @@ def run_scenario_3b(
         with open(sync_marker_file, "w", encoding="utf-8") as fh:
             fh.write("READY_TO_KILL_INTERMEDIATE\n")
         leaf_arrived.set()
-        deadline = time.time() + 18.0
+        deadline = time.time() + wait_window
         while time.time() < deadline:
             try:
                 if hp_card is not None:
@@ -1274,10 +1290,10 @@ def run_scenario_3b(
             time.sleep(0.6)
             msg_data["sync_hook_spiffe_id"] = gw.identity.spiffe_id
             orch_card = gw.get_orchestrator_card()
-            a2a_short = gw.a2a_client_for(agent_card=orch_card, timeout=45.0)
+            a2a_short = gw.a2a_client_for(agent_card=orch_card, timeout=max(45.0, wait_window + 25.0))
         else:
             msg_data["sync_hook_url"] = SYNC_HOOK_URL or f"http://{self_pod_ip}:19090/sync"
-            a2a_short = gw.a2a_client_for(ORCH_URL, timeout=45.0)
+            a2a_short = gw.a2a_client_for(ORCH_URL, timeout=max(45.0, wait_window + 25.0))
 
         a2a_short.send_message(
             message=Message.create_user(
@@ -1875,10 +1891,12 @@ def run_scenario_6_whole_cluster_partition(
     ack_disconnected_file: str = "/tmp/s6_ack_disconnected",
     ready_reconnect_file: str = "/tmp/s6_ready_reconnect",
     ack_reconnected_file: str = "/tmp/s6_ack_reconnected",
+    operator_timeout_sec: float = 45.0,
 ) -> Dict[str, Any]:
     """Scenario 6: End-to-end Whole-Cluster Network Partition, Fail-Closed `503`, and Autonomous Recovery
     within a single persistent in-memory `GatewaySession` (zero serialized keys or tokens!).
     """
+    marker_wait_sec = max(45.0, float(operator_timeout_sec))
     for mf in (
         ready_disconnect_file,
         ack_disconnected_file,
@@ -1923,7 +1941,7 @@ def run_scenario_6_whole_cluster_partition(
     # Signal host runner to execute `docker network disconnect kind lctmh-beta-control-plane`
     with open(ready_disconnect_file, "w", encoding="utf-8") as fh:
         fh.write("READY\n")
-    _wait_for_marker(ack_disconnected_file, timeout_sec=45.0)
+    _wait_for_marker(ack_disconnected_file, timeout_sec=marker_wait_sec)
 
     # 2. Verify autonomous survivability of Clusters Alpha, Pay, and Audit while Cluster Beta is severed!
     survivability: Dict[str, int] = {
@@ -1989,7 +2007,7 @@ def run_scenario_6_whole_cluster_partition(
     # Signal host runner to execute `docker network connect kind lctmh-beta-control-plane`
     with open(ready_reconnect_file, "w", encoding="utf-8") as fh:
         fh.write("READY\n")
-    _wait_for_marker(ack_reconnected_file, timeout_sec=45.0)
+    _wait_for_marker(ack_reconnected_file, timeout_sec=marker_wait_sec)
 
     # 4. Wait for Cluster Beta mTLS endpoints to recover autonomously and execute full workflow
     if flight_c is not None and hotel_p_c is not None:
@@ -2433,16 +2451,14 @@ def run_m8_protocol_comparison(
             sts_origins=gw.oauth_sts_origins("org-alpha.io"),
             subject_token=user_access_tok,
             target_audience=orch_card.spiffe_id,
-            caller_spiffe_id=gw.identity.spiffe_id,
-            caller_workload_svid=gw.identity.workload_svid,
+            caller_identity=gw.identity,
             client_id="lct-gateway",
         )
         ex_flight_fed = gw.oauth_client.exchange_token(
             sts_origins=gw.oauth_sts_origins("org-beta.io"),
             subject_token=user_access_tok,
             target_audience=flight_card.spiffe_id,
-            caller_spiffe_id=gw.identity.spiffe_id,
-            caller_workload_svid=gw.identity.workload_svid,
+            caller_identity=gw.identity,
             client_id="lct-gateway",
         )
         tid_d5_lct = f"task-m8-d5-lct-{run_id}"
@@ -2575,7 +2591,16 @@ def run_m8_protocol_comparison(
     for td_peer in ("org-beta.io", "org-payment.io"):
         for s_orig in gw.oauth_sts_origins(td_peer):
             try:
-                r_lg = httpx.get(f"{s_orig}/v1/sts/exchange-logs", timeout=4.0, trust_env=False)
+                gw_csec = gw.oauth_client.get_client_secret("lct-gateway")
+                log_auth = ("lct-gateway", gw_csec) if gw_csec else None
+                log_hdrs = build_audit_query_headers(gw.identity) if log_auth is None else {}
+                r_lg = httpx.get(
+                    f"{s_orig}/v1/sts/exchange-logs",
+                    auth=log_auth,
+                    headers=log_hdrs,
+                    timeout=4.0,
+                    trust_env=False,
+                )
                 if r_lg.status_code == 200:
                     lg_doc = r_lg.json()
                     sts_log_counts[td_peer] = int(lg_doc.get("exchange_count") or 0)
@@ -2664,6 +2689,11 @@ def main() -> None:
     parser.add_argument("--foreign-pod-ips-json", default="{}")
     parser.add_argument("--skip-sts-partition", action="store_true")
     parser.add_argument("--task-id", default="")
+    parser.add_argument(
+        "--operator-timeout",
+        type=float,
+        default=float(os.environ.get("LCT_OPERATOR_TIMEOUT_SEC", "45.0")),
+    )
     args = parser.parse_args()
 
     gw = GatewaySession()
@@ -2680,11 +2710,21 @@ def main() -> None:
         elif phase == "scenario3a_forged_skip_blocked_while_alive":
             out = run_scenario_3a(gw, args.run_id)
         elif phase == "scenario3b_genuine_skip_level_when_pod_killed":
-            out = run_scenario_3b(gw, args.run_id, args.self_pod_ip, args.sync_marker_file)
+            out = run_scenario_3b(
+                gw,
+                args.run_id,
+                args.self_pod_ip,
+                args.sync_marker_file,
+                operator_timeout_sec=args.operator_timeout,
+            )
         elif phase == "scenario4_fagin_degradation_concurrency_and_bypass_guard":
             out = run_scenario_4(gw, args.run_id, args.pod_ips_json)
         elif phase == "scenario6_whole_cluster_partition":
-            out = run_scenario_6_whole_cluster_partition(gw, args.run_id)
+            out = run_scenario_6_whole_cluster_partition(
+                gw,
+                args.run_id,
+                operator_timeout_sec=args.operator_timeout,
+            )
         elif phase == "scenario5_cluster_audit_reconstruction":
             out = run_scenario_5(gw)
         elif phase == "m8_compare_protocols":
@@ -2723,6 +2763,7 @@ def main() -> None:
                     gw,
                     args.run_id,
                     sync_marker_file=(args.sync_marker_file or None),
+                    operator_timeout_sec=args.operator_timeout,
                 )
             elif phase == "ws_scenario5":
                 out = run_ws_scenario_5_degradation_compare_and_audit(gw, args.run_id)

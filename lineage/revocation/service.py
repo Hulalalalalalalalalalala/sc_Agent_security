@@ -1054,19 +1054,27 @@ class RevocationReplicaClient:
         local_trie: Optional[LineagePrefixTrie] = None,
         timeout: float = 3.0,
         ssl_context: Optional[ssl.SSLContext] = None,
+        allowed_service_paths: Iterable[str] = ("/ns/sys/sa/revocation",),
     ) -> None:
         self.revocation_url = revocation_url.rstrip("/")
         self.trust_resolver = trust_resolver
         self.trie = local_trie if local_trie is not None else LineagePrefixTrie()
         self.timeout = timeout
         self.ssl_context = ssl_context
+        self.allowed_service_paths = frozenset(
+            str(p).strip() for p in allowed_service_paths if str(p).strip()
+        )
         self._sync_lock = threading.Lock()
         self._bg_stop = threading.Event()
         self._bg_thread: Optional[threading.Thread] = None
         self.last_service_svid: str = ""
+        self.last_sync_at: float = time.time()
         self._remote_cursor: int = self.trie.version
         self._remote_instance_jkt: str = ""
         self._signer_last_timestamps: Dict[str, float] = {}
+
+    def staleness_seconds(self) -> float:
+        return max(0.0, time.time() - float(self.last_sync_at))
 
     def _verify_kwarg(self) -> Any:
         return self.ssl_context if self.ssl_context is not None else True
@@ -1079,30 +1087,32 @@ class RevocationReplicaClient:
         min_prev_version: Optional[int] = None,
     ) -> int:
         events_list = list(raw_events)
-        verified_jwk_cache: Dict[
-            Tuple[str, Optional[float]], Tuple[str, str, Dict[str, Any]]
-        ] = {}
+        now_wall = time.time()
+        # Keyed strictly on `svid_tok` (verified against wall-clock `now_wall`, fixing 0% cache hit bug!)
+        verified_jwk_cache: Dict[str, Tuple[str, str, Dict[str, Any], float]] = {}
 
-        def _resolve_signer(
-            svid_tok: str, eval_ts: Optional[float] = None
-        ) -> Tuple[str, str, Dict[str, Any]]:
-            cache_key = (svid_tok, eval_ts)
-            cached = verified_jwk_cache.get(cache_key)
+        def _resolve_signer(svid_tok: str) -> Tuple[str, str, Dict[str, Any], float]:
+            cached = verified_jwk_cache.get(svid_tok)
             if cached is not None:
                 return cached
             try:
-                claims = self.trust_resolver.verify_workload_svid(svid_tok, now=eval_ts)
+                claims = self.trust_resolver.verify_workload_svid(svid_tok, now=now_wall)
             except IdentityError as exc:
                 raise RevocationError(
                     f"Revocation service SVID verification failed: {exc}"
                 ) from exc
             sp = SpiffeId.parse(str(claims["sub"]))
-            res = (sp.trust_domain, str(claims["cnf"]["jkt"]), claims["cnf"]["jwk"])
-            verified_jwk_cache[cache_key] = res
+            if self.allowed_service_paths and sp.path not in self.allowed_service_paths:
+                raise RevocationError(
+                    f"Unauthorized revocation signer path {sp.path!r} (allowed: {sorted(self.allowed_service_paths)!r})"
+                )
+            svid_iat = float(claims.get("iat", 0.0))
+            res = (sp.trust_domain, str(claims["cnf"]["jkt"]), claims["cnf"]["jwk"], svid_iat)
+            verified_jwk_cache[svid_tok] = res
             return res
 
         if service_svid:
-            _resolve_signer(service_svid, eval_ts=None)
+            _resolve_signer(service_svid)
             self.last_service_svid = service_svid
 
         if not events_list:
@@ -1114,7 +1124,6 @@ class RevocationReplicaClient:
             else (0 if allow_epoch_merge else self.trie.version)
         )
         staged_signer_ts = dict(self._signer_last_timestamps)
-        now_wall = time.time()
         for raw_ev in events_list:
             ev_dict = dict(raw_ev)
             ev_svid = str(ev_dict.get("service_svid") or service_svid)
@@ -1128,7 +1137,11 @@ class RevocationReplicaClient:
                 )
             if ev.timestamp > (now_wall + 30.0):
                 raise RevocationError("RevocationEvent timestamp is in the future")
-            signer_td, signer_jkt, svc_jwk = _resolve_signer(ev_svid, eval_ts=ev.timestamp)
+            signer_td, signer_jkt, svc_jwk, svid_iat = _resolve_signer(ev_svid)
+            if svid_iat > 0.0 and ev.timestamp < (svid_iat - 30.0):
+                raise RevocationError(
+                    f"Backdated RevocationEvent timestamp {ev.timestamp:.3f} precedes SVID iat {svid_iat:.3f}"
+                )
             if ev.origin_version is not None and ev.trust_domain != signer_td:
                 raise RevocationError(
                     f"Federated RevocationEvent signer domain {signer_td!r} != {ev.trust_domain!r}"
@@ -1182,6 +1195,8 @@ class RevocationReplicaClient:
             with httpx.Client(
                 verify=self._verify_kwarg(),
                 timeout=max(self.timeout, (wait_ms / 1000.0) + 4.5),
+                trust_env=False,
+                follow_redirects=False,
             ) as client:
                 resp = client.get(
                     f"{self.revocation_url}/v1/events",
@@ -1199,6 +1214,11 @@ class RevocationReplicaClient:
         if svc_svid:
             try:
                 svc_claims = self.trust_resolver.verify_workload_svid(svc_svid)
+                svc_sp = SpiffeId.parse(str(svc_claims["sub"]))
+                if self.allowed_service_paths and svc_sp.path not in self.allowed_service_paths:
+                    raise RevocationError(
+                        f"Unauthorized RevocationService SVID path {svc_sp.path!r}"
+                    )
                 svc_jkt = str(svc_claims["cnf"]["jkt"])
             except IdentityError as exc:
                 raise RevocationError(
@@ -1206,52 +1226,64 @@ class RevocationReplicaClient:
                 ) from exc
 
         server_ver = int(body.get("version", since))
+        jkt_rotated_flag = bool(known_jkt and svc_jkt and svc_jkt != known_jkt)
+        resync_body: Optional[Dict[str, Any]] = None
+        if since > 0 and jkt_rotated_flag:
+            # Perform network re-pull from v0 OUTSIDE `_sync_lock`!
+            reset_params = dict(params)
+            reset_params["since_version"] = 0
+            reset_params["wait_ms"] = 0
+            try:
+                with httpx.Client(
+                    verify=self._verify_kwarg(),
+                    timeout=max(self.timeout, 4.5),
+                    trust_env=False,
+                    follow_redirects=False,
+                ) as client:
+                    resp0 = client.get(
+                        f"{self.revocation_url}/v1/events",
+                        params=reset_params,
+                    )
+                    resp0.raise_for_status()
+                    resync_body = resp0.json()
+            except Exception as exc:
+                raise RevocationError(
+                    f"Failed to resync restarted RevocationService at {self.revocation_url}: {exc}"
+                ) from exc
+
         with self._sync_lock:
-            jkt_rotated = bool(known_jkt and svc_jkt and svc_jkt != known_jkt)
+            jkt_rotated = bool(self._remote_instance_jkt and svc_jkt and svc_jkt != self._remote_instance_jkt)
             if since > 0 and not jkt_rotated and server_ver < since:
                 raise RevocationError(
                     f"RevocationService version rollback ({server_ver} < {since}) "
                     f"within same instance JKT {svc_jkt!r}"
                 )
-            if since > 0 and jkt_rotated:
-                # Upstream RevocationService genuinely restarted with new RAM keypair: re-pull from v0!
-                reset_params = dict(params)
-                reset_params["since_version"] = 0
-                reset_params["wait_ms"] = 0
-                try:
-                    with httpx.Client(
-                        verify=self._verify_kwarg(),
-                        timeout=max(self.timeout, 4.5),
-                    ) as client:
-                        resp0 = client.get(
-                            f"{self.revocation_url}/v1/events",
-                            params=reset_params,
-                        )
-                        resp0.raise_for_status()
-                        body = resp0.json()
-                except Exception as exc:
-                    raise RevocationError(
-                        f"Failed to resync restarted RevocationService at {self.revocation_url}: {exc}"
-                    ) from exc
-                svc_svid = str(body.get("service_svid", ""))
+            if since > 0 and jkt_rotated and resync_body is not None:
+                svc_svid = str(resync_body.get("service_svid", ""))
                 if svc_svid:
                     try:
                         svc_claims0 = self.trust_resolver.verify_workload_svid(svc_svid)
+                        svc_sp0 = SpiffeId.parse(str(svc_claims0["sub"]))
+                        if self.allowed_service_paths and svc_sp0.path not in self.allowed_service_paths:
+                            raise RevocationError(
+                                f"Unauthorized RevocationService SVID path on resync: {svc_sp0.path!r}"
+                            )
                         svc_jkt = str(svc_claims0["cnf"]["jkt"])
                     except IdentityError as exc:
                         raise RevocationError(
                             f"Revocation service SVID verification failed on resync: {exc}"
                         ) from exc
-                server_ver = int(body.get("version", 0))
+                server_ver = int(resync_body.get("version", 0))
                 out_ver = self._verify_and_apply_events(
                     service_svid=svc_svid,
-                    raw_events=body.get("events", []),
+                    raw_events=resync_body.get("events", []),
                     allow_epoch_merge=True,
                     min_prev_version=0,
                 )
                 self._remote_cursor = server_ver
                 if svc_jkt:
                     self._remote_instance_jkt = svc_jkt
+                self.last_sync_at = time.time()
                 return out_ver
 
             use_merge = self._remote_cursor != self.trie.version
@@ -1265,6 +1297,7 @@ class RevocationReplicaClient:
                 self._remote_cursor = server_ver
             if svc_jkt:
                 self._remote_instance_jkt = svc_jkt
+            self.last_sync_at = time.time()
             return out_ver
 
     def start_background_sync(self, wait_ms: int = 500) -> None:

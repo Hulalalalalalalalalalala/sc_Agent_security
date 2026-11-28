@@ -715,6 +715,8 @@ def verify_and_accept_skip_level_request(
     prune_dead_intermediate: bool = True,
     client_ssl_context: Optional[ssl.SSLContext] = None,
     mtls_bundle: Optional[WorkloadMTLSBundle] = None,
+    peer_spiffe_id: Optional[str] = None,
+    peer_jkt: Optional[str] = None,
 ) -> Tuple[SkipLevelReceipt, LineageToken]:
     """Ancestor-side cryptographic & active liveness verification of `SkipLevelReceipt`."""
     now_ts = time.time()
@@ -729,18 +731,20 @@ def verify_and_accept_skip_level_request(
     if receipt.target_ancestor_jkt != ancestor_identity.jkt:
         raise ResilienceError("SkipLevelReceipt target_ancestor_jkt mismatch with self")
 
-    # Enforce SkipLevelReceipt timestamp freshness & anti-replay
+    # Enforce SkipLevelReceipt timestamp freshness
     if receipt.timestamp > now_ts + 5.0:
         raise ResilienceError("SkipLevelReceipt timestamp is in the future")
     if now_ts - receipt.timestamp > max_receipt_age_seconds:
         raise ResilienceError("SkipLevelReceipt has expired (exceeded max_receipt_age_seconds)")
 
-    if receipt_replay_cache is not None and not receipt_replay_cache.check_and_record(
-        receipt.receipt_id, now=now_ts
-    ):
-        raise ResilienceError(f"SkipLevelReceipt replay detected: {receipt.receipt_id!r}")
+    # 1. Verify mTLS channel binding (when mTLS active) BEFORE mutating replay cache or pruning!
+    if mtls_bundle is not None:
+        if peer_spiffe_id != receipt.child_spiffe_id or peer_jkt != embedded_token.holder_cnf_jkt:
+            raise ResilienceError(
+                f"MTLS_CHANNEL_BINDING_MISMATCH: mTLS peer {peer_spiffe_id!r} != SkipLevelReceipt child {receipt.child_spiffe_id!r}"
+            )
 
-    # 1. Verify DPoP proof proves HTTP sender is genuinely leaf holder C!
+    # 2. Verify DPoP proof proves HTTP sender is genuinely leaf holder C!
     try:
         dpop_info = ancestor_verifier.dpop_verifier.verify_proof(
             dpop_proof=dpop_proof or "",
@@ -753,12 +757,14 @@ def verify_and_accept_skip_level_request(
     except DPoPError as exc:
         raise ResilienceError(f"SkipLevelReceipt DPoP verification failed: {exc}") from exc
 
-    # 2. Sync revocation state if replica attached, then verify C's full lineage back to B_0
+    # 3. Fail-closed revocation sync if replica attached, then verify C's full lineage back to B_0
     if revocation_replica is not None:
         try:
             revocation_replica.sync_now()
-        except RevocationError:
-            pass
+        except RevocationError as exc:
+            raise ResilienceError(
+                f"SkipLevelReceipt revocation sync failed (fail-closed): {exc}"
+            ) from exc
 
     try:
         ancestor_verifier.verify_single_chain_full(
@@ -767,9 +773,7 @@ def verify_and_accept_skip_level_request(
     except (TokenError, RevocationError) as exc:
         raise ResilienceError(f"SkipLevelReceipt lineage rejected: {exc}") from exc
 
-    # 3. ACTIVE LIVENESS PROBE OF SKIPPED INTERMEDIATE ANCESTORS (`[HIGH-01]` & `[MEDIUM-R2-01]`)
-    # Fail closed if no trusted endpoint is attested for any skipped ancestor, and assert
-    # probe_url strictly hits `<clean_origin>/healthz` with zero query/userinfo smuggling!
+    # 4. ACTIVE LIVENESS PROBE OF ALL SKIPPED INTERMEDIATE ANCESTORS (`[HIGH-01]` & `[MEDIUM-R2-01]`)
     for sk_id in receipt.skipped_ancestors:
         trusted_urls = _resolve_trusted_skipped_endpoints(
             embedded_token, sk_id, directory_client=directory_client
@@ -820,7 +824,13 @@ def verify_and_accept_skip_level_request(
                 # Connection refused / timeout confirms intermediate ancestor is unreachable
                 continue
 
-    # 4. Emit SKIP_LEVEL_ACCEPT audit record BEFORE pruning dead intermediate branch
+    # 5. Commit receipt anti-replay ONLY AFTER all auth, revocation, and liveness checks pass!
+    if receipt_replay_cache is not None and not receipt_replay_cache.check_and_record(
+        receipt.receipt_id, now=now_ts
+    ):
+        raise ResilienceError(f"SkipLevelReceipt replay detected: {receipt.receipt_id!r}")
+
+    # 6. Emit SKIP_LEVEL_ACCEPT audit record (stripped of raw token & result_payload) BEFORE pruning
     if audit_emitter is not None:
         audit_emitter.emit(
             event_type=AuditEventType.SKIP_LEVEL_ACCEPT,
@@ -837,16 +847,17 @@ def verify_and_accept_skip_level_request(
                 "child_spiffe_id": receipt.child_spiffe_id,
                 "skipped_ancestors": list(receipt.skipped_ancestors),
                 "result_sha256": receipt.result_sha256,
+                "token_sha256": receipt.token_sha256,
             },
             decision="ALLOW",
-            receipt_payload=receipt.to_dict(),
+            receipt_payload=receipt.to_redacted_audit_dict(),
         )
 
-    # 5. Prune genuinely dead intermediate branch (presenting `authority_token`)
+    # 7. Prune ALL genuinely dead intermediate branches (presenting `authority_token`)
     if prune_dead_intermediate and revocation_replica is not None:
-        dead_id = receipt.failure_evidence.failed_spiffe_id
+        skipped_set = set(receipt.skipped_ancestors)
         for hop in embedded_token.hops:
-            if hop.delegate_spiffe_id == dead_id:
+            if hop.delegate_spiffe_id in skipped_set:
                 try:
                     rev_ev = revocation_replica.revoke_prefix(
                         caller=ancestor_identity,
@@ -875,6 +886,5 @@ def verify_and_accept_skip_level_request(
                         )
                 except Exception:
                     pass
-                break
 
     return receipt, embedded_token

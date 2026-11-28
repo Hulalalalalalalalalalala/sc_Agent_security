@@ -1,0 +1,35 @@
+{
+  "status": "PASS",
+  "task_id": "ws-m12-hardening-s9-med-cohort",
+  "raw_export_hospital_b_http": 403,
+  "raw_export_inst_c_http": 403,
+  "raw_export_consent_refusal_http": 403,
+  "aggregated_cohort": {
+    "aggregation_id": "COH-24BA7C4C",
+    "study_id": "STUDY-MED-2026-07",
+    "institutions_aggregated": 2,
+    "institutions": [
+      "institution-bob",
+      "institution-carol"
+    ],
+    "verified_institution_spiffe_ids": [
+      "spiffe://org-beta.io/ns/lineage-beta/sa/assistant-bob",
+      "spiffe://org-payment.io/ns/lineage-pay/sa/assistant-carol"
+    ],
+    "cohort_digests_verified": true,
+    "total_sample_count": 801,
+    "pooled_event_rate": 0.07474,
+    "raw_pii_present": false,
+    "task_id": "ws-m12-hardening-s9-med-cohort",
+    "sub": "user:alice@org-alpha.io",
+    "dp_mechanisms": [
+      "laplace_csprng"
+    ],
+    "per_institution_dp_epsilon": {
+      "institution-bob": 0.5,
+      "institution-carol": 0.5
+    }
+  },
+  "cross_task_commercial_replay_http": 403,
+  "distributed_audit_complete": true
+}

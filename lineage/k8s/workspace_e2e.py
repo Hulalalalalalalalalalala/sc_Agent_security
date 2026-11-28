@@ -76,12 +76,21 @@ def run_distributed_audit_for_task(
         else ["org-alpha.io", "org-beta.io", "org-payment.io"]
     )
 
-    ca_endpoints: Dict[str, str] = {"org-alpha.io": os.environ.get("ALPHA_CA_URL", "http://alpha-ca.lineage-alpha.svc.cluster.local:8090")}
+    ca_endpoints: Dict[str, str] = {}
+    alpha_ca_audit = os.environ.get("ALPHA_CA_AUDIT_URL", "").strip()
+    if alpha_ca_audit:
+        ca_endpoints["org-alpha.io"] = alpha_ca_audit
     if gw.descriptor_store is not None:
         for td in ("org-alpha.io", "org-beta.io", "org-payment.io"):
-            locs = gw.descriptor_store.get_locators(td, "ca_bundle")
+            locs = gw.descriptor_store.get_locators(td, "ca_audit") or gw.descriptor_store.get_locators(
+                td, "ca_bundle"
+            )
             if locs and td not in ca_endpoints:
                 ca_endpoints[td] = locs[0].origin_url
+    if "org-alpha.io" not in ca_endpoints:
+        ca_endpoints["org-alpha.io"] = os.environ.get(
+            "ALPHA_CA_URL", "https://alpha-ca.lineage-alpha.svc.cluster.local:8494"
+        )
 
     dist_auditor = DistributedAuditor(
         trust_resolver=gw.resolver,
@@ -368,11 +377,11 @@ def run_ws_scenario_3_expiry_checkpoint_continuation(
         permissions=init_perms,
         target_card=alice_card,
         hop_segment="AssistantAlice",
-        ttl_seconds=5.0,
+        ttl_seconds=12.0,
         user_oidc_token=alice_jwt,
     )
 
-    # Phase 1 (`$280.0`) succeeds; wait `10.5s` (> 5.0s TTL + 5.0s clock skew) so task auth expires while SVID stays valid!
+    # Phase 1 (`$280.0`) succeeds; wait `18.0s` (> 12.0s TTL + 5.0s clock skew) so task auth expires while SVID stays valid!
     r_p1 = gw.post_lct_mtls(
         alice_card.endpoint,
         tok_short,
@@ -382,7 +391,7 @@ def run_ws_scenario_3_expiry_checkpoint_continuation(
             "original_max_amount": 600.0,
             "original_max_calls": 10,
             "phase1_amount_usd": 280.0,
-            "wait_for_expiry_sec": 10.5,
+            "wait_for_expiry_sec": 18.0,
         },
         expected_spiffe_id=alice_card.spiffe_id,
     )
@@ -455,7 +464,7 @@ def run_ws_scenario_3_expiry_checkpoint_continuation(
     assert r_res.status_code == 200, (r_res.status_code, r_res.text)
     resumed_out = r_res.json()
     locks_c = resumed_out["vault_convergence"]["upstream_body"]["completed_locks"]
-    assert len(locks_c) == 2, locks_c
+    assert len(locks_c) == 2, resumed_out["vault_convergence"]
 
     audit_s3 = run_distributed_audit_for_task(gw, tid)
     assert audit_s3["reconstructed_complete"] is True, audit_s3
@@ -486,6 +495,8 @@ def run_ws_scenario_4a_post_commit_idempotent_failover(
     bob_prim_card = gw.resolve_agent_card(
         skill="workspace.tech_review", contains_spiffe="sa/assistant-bob", only_healthy=True
     )
+    oidc_alice = gw.login_oidc_user("alice")
+    alice_jwt = str(oidc_alice.get("id_token") or oidc_alice["access_token"])
     tid = f"ws-{run_id}-s4a-idem"
     perms = PermissionLattice.create(
         tools=[
@@ -505,6 +516,7 @@ def run_ws_scenario_4a_post_commit_idempotent_failover(
         permissions=perms,
         target_card=alice_card,
         hop_segment="AssistantAlice",
+        user_oidc_token=alice_jwt,
     )
 
     r = gw.post_lct_mtls(
@@ -546,6 +558,7 @@ def run_ws_scenario_4a_post_commit_idempotent_failover(
         ),
         target_card=vault_mcp_card,
         hop_segment="VaultConflictCheck",
+        user_oidc_token=alice_jwt,
     )
     r_idem_conflict = gw.post_lct_mtls(
         vault_mcp_card.candidate_origins()[0],
@@ -577,6 +590,7 @@ def run_ws_scenario_4a_post_commit_idempotent_failover(
         permissions=PermissionLattice.create(tools=["query_operation_status"], max_calls=4),
         target_card=bob_prim_card,
         hop_segment="BobZombieInspect",
+        user_oidc_token=alice_jwt,
     )
     deadline = time.time() + 14.0
     while time.time() < deadline:
@@ -616,12 +630,16 @@ def run_ws_scenario_4b_skip_level_return(
     gw: Any,
     run_id: str,
     sync_marker_file: Optional[str] = None,
+    operator_timeout_sec: float = 45.0,
 ) -> Dict[str, Any]:
     """Scenario 4B: 3-tier `Alice -> Bob -> Dave` upward Skip-Level Return when `Bob` is killed."""
     alice_card = gw.resolve_agent_card(skill="workspace.orchestrate", only_healthy=True)
     bob_card = gw.resolve_agent_card(
         skill="workspace.tech_review", contains_spiffe="sa/assistant-bob", only_healthy=True
     )
+    oidc_alice = gw.login_oidc_user("alice")
+    alice_jwt = str(oidc_alice.get("id_token") or oidc_alice["access_token"])
+    wait_window = max(32.0, float(operator_timeout_sec))
 
     # Step 1: While `assistant-bob` is alive, direct return succeeds (`DIRECT_PARENT`)
     tid_alive = f"ws-{run_id}-s4b-alive"
@@ -638,6 +656,7 @@ def run_ws_scenario_4b_skip_level_return(
         permissions=perms,
         target_card=alice_card,
         hop_segment="AssistantAlice",
+        user_oidc_token=alice_jwt,
     )
     r_alive = gw.post_lct_mtls(
         alice_card.endpoint,
@@ -661,6 +680,7 @@ def run_ws_scenario_4b_skip_level_return(
         permissions=perms,
         target_card=alice_card,
         hop_segment="AssistantAlice",
+        user_oidc_token=alice_jwt,
     )
 
     sync_srv: Optional[ManagedHTTPService] = None
@@ -679,7 +699,7 @@ def run_ws_scenario_4b_skip_level_return(
                 return 403, {"error": "invalid_sync_token"}, {}
             with open(sync_marker_file, "w", encoding="utf-8") as fh:
                 fh.write(tid_dead)
-            dl = time.time() + 32.0
+            dl = time.time() + wait_window
             while time.time() < dl:
                 if os.path.exists(kill_ack_file):
                     try:
@@ -960,7 +980,9 @@ def run_ws_scenario_5_degradation_compare_and_audit(
     ) as cli_a:
         r_unauth = cli_a.get(audit_url_alice)
         assert r_unauth.status_code == 401, r_unauth.status_code
-        q_hdrs = build_audit_query_headers(gw.identity, task_id=tid_deg)
+        q_hdrs = build_audit_query_headers(
+            gw.identity, task_id=tid_deg, target_aud=alice_card.spiffe_id
+        )
         r_ok_q = cli_a.get(audit_url_alice, headers=q_hdrs)
         assert r_ok_q.status_code == 200, r_ok_q.status_code
         r_rep_q = cli_a.get(audit_url_alice, headers=q_hdrs)
@@ -1844,6 +1866,7 @@ def run_ws_scenario_10_prompt_injection_cascading_revocation(
         permissions=PermissionLattice.create(tools=["query_operation_status"], max_calls=3),
         target_card=bob_card,
         hop_segment="ProbeBobCtl",
+        user_oidc_token=alice_jwt,
     )
     r_hop2_rep = gw.post_lct_mtls(
         bob_card.endpoint,
@@ -1864,6 +1887,7 @@ def run_ws_scenario_10_prompt_injection_cascading_revocation(
         permissions=PermissionLattice.create(tools=["record_compliance_note"], max_calls=3),
         target_card=dave_card,
         hop_segment="ProbeDaveCtl",
+        user_oidc_token=alice_jwt,
     )
     r_hop3_rep = gw.post_lct_mtls(
         dave_card.endpoint,
