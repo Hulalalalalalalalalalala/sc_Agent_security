@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+import sqlite3
 import ssl
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import httpx
 
@@ -63,13 +67,18 @@ class AgentDirectoryService:
         allowed_locator_cidrs: Optional[Iterable[str] | str] = None,
         on_descriptor_learned: Optional[Callable[[Any], None]] = None,
         registry_mode: str = "federated",
+        storage_path: Optional[str] = None,
+        health_host: Optional[str] = None,
     ) -> None:
         clean_rmode = str(registry_mode or "federated").strip().lower()
-        if clean_rmode not in ("federated", "centralized"):
+        if clean_rmode == "standalone":
+            clean_rmode = "platform"
+        if clean_rmode not in ("federated", "centralized", "platform"):
             raise ValueError(
-                f"Invalid registry_mode {registry_mode!r}; expected 'federated' or 'centralized'"
+                f"Invalid registry_mode {registry_mode!r}; expected 'federated', 'centralized', or 'platform'"
             )
         self.registry_mode = clean_rmode
+        self._is_shared_registry = clean_rmode in ("centralized", "platform")
         self.trust_resolver = trust_resolver
         self.revocation_trie = revocation_trie
         self.revocation_replica = revocation_replica
@@ -87,7 +96,15 @@ class AgentDirectoryService:
         self.on_descriptor_learned = on_descriptor_learned
         self._lock = threading.RLock()
         self._cards: Dict[str, AgentCard] = {}
+        self._max_versions: Dict[str, int] = {}
         self._quarantined_spiffe_ids: Set[str] = set()
+        self.storage_path: Optional[str] = (
+            str(storage_path).strip() if storage_path and str(storage_path).strip() else None
+        )
+        self._db_conn: Optional[sqlite3.Connection] = None
+        if self.storage_path is not None:
+            self._init_storage(self.storage_path)
+            self._load_from_storage()
         self._authorized_admins: Set[str] = {
             SpiffeId.parse(a).uri for a in authorized_admins
         }
@@ -97,7 +114,7 @@ class AgentDirectoryService:
         self._http = ManagedHTTPService(
             service_name="agent-directory",
             dispatcher=self._dispatch,
-            host=host,
+            host=(health_host if health_host is not None else host),
             port=port,
             ssl_context=ssl_context,
             peer_cert_verifier=peer_cert_verifier,
@@ -127,9 +144,9 @@ class AgentDirectoryService:
         )
 
     def start(self) -> str:
-        url = self._http.start()
         if self._federation_http is not None:
             self._federation_http.start()
+        url = self._http.start()
         if self.peer_directory_urls or self.descriptor_store is not None:
             self.start_federation_sync()
         return url
@@ -139,6 +156,210 @@ class AgentDirectoryService:
         if self._federation_http is not None:
             self._federation_http.stop()
         self._http.stop()
+        with self._lock:
+            if self._db_conn is not None:
+                try:
+                    self._db_conn.close()
+                except Exception:
+                    pass
+                self._db_conn = None
+
+    def _init_storage(self, raw_path: str) -> None:
+        db_file = Path(raw_path).expanduser()
+        parent = db_file.parent
+        if not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        is_new = not db_file.exists()
+        conn = sqlite3.connect(str(db_file), check_same_thread=False, timeout=15.0)
+        if is_new:
+            try:
+                os.chmod(db_file, 0o660)
+            except OSError:
+                pass
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_cards (
+                spiffe_id TEXT PRIMARY KEY,
+                trust_domain TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                expires_at REAL NOT NULL,
+                card_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quarantined_workloads (
+                spiffe_id TEXT PRIMARY KEY,
+                quarantined_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS card_version_watermarks (
+                spiffe_id TEXT PRIMARY KEY,
+                max_version INTEGER NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        self._db_conn = conn
+
+    def _load_from_storage(self) -> None:
+        with self._lock:
+            if self._db_conn is None:
+                return
+            now_ts = time.time()
+            for (sid, mver) in self._db_conn.execute(
+                "SELECT spiffe_id, max_version FROM card_version_watermarks"
+            ).fetchall():
+                try:
+                    SpiffeId.parse(str(sid))
+                    self._max_versions[str(sid)] = max(
+                        self._max_versions.get(str(sid), 0), int(mver)
+                    )
+                except Exception:
+                    continue
+
+            for (sid, ver) in self._db_conn.execute(
+                "SELECT spiffe_id, version FROM agent_cards"
+            ).fetchall():
+                try:
+                    SpiffeId.parse(str(sid))
+                    self._max_versions[str(sid)] = max(
+                        self._max_versions.get(str(sid), 0), int(ver)
+                    )
+                except Exception:
+                    continue
+
+            self._db_conn.execute(
+                "DELETE FROM agent_cards WHERE expires_at <= ?", (now_ts,)
+            )
+            for (q_sid,) in self._db_conn.execute(
+                "SELECT spiffe_id FROM quarantined_workloads"
+            ).fetchall():
+                try:
+                    norm_q = SpiffeId.parse(str(q_sid)).uri
+                    self._quarantined_spiffe_ids.add(norm_q)
+                except Exception:
+                    continue
+
+            corrupted_ids: List[str] = []
+            rows = self._db_conn.execute(
+                "SELECT spiffe_id, card_json FROM agent_cards WHERE expires_at > ?",
+                (now_ts,),
+            ).fetchall()
+            for row_sid, card_json_str in rows:
+                try:
+                    raw_card = json.loads(card_json_str)
+                    card = AgentCard.from_persisted_dict(
+                        raw_card,
+                        trust_resolver=self.trust_resolver,
+                        now=now_ts,
+                        allowed_locator_cidrs=self.allowed_locator_cidrs,
+                    )
+                    if card.spiffe_id != str(row_sid):
+                        corrupted_ids.append(str(row_sid))
+                        continue
+                    self._cards[card.spiffe_id] = card
+                    self._max_versions[card.spiffe_id] = max(
+                        self._max_versions.get(card.spiffe_id, 0), card.version
+                    )
+                except Exception:
+                    corrupted_ids.append(str(row_sid))
+            if corrupted_ids:
+                self._db_conn.executemany(
+                    "DELETE FROM agent_cards WHERE spiffe_id = ?",
+                    [(cid,) for cid in corrupted_ids],
+                )
+            self._db_conn.commit()
+
+    def _persist_card_locked(self, card: AgentCard) -> None:
+        if self._db_conn is None:
+            return
+        now_ts = time.time()
+        card_json_str = json.dumps(card.to_dict(), sort_keys=True, separators=(",", ":"))
+        self._db_conn.execute(
+            """
+            INSERT INTO agent_cards (spiffe_id, trust_domain, version, expires_at, card_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(spiffe_id) DO UPDATE SET
+                trust_domain = excluded.trust_domain,
+                version = excluded.version,
+                expires_at = excluded.expires_at,
+                card_json = excluded.card_json,
+                updated_at = excluded.updated_at
+            WHERE excluded.version >= agent_cards.version
+            """,
+            (
+                card.spiffe_id,
+                card.trust_domain,
+                int(card.version),
+                float(card.expires_at),
+                card_json_str,
+                now_ts,
+            ),
+        )
+        self._db_conn.execute(
+            """
+            INSERT INTO card_version_watermarks (spiffe_id, max_version)
+            VALUES (?, ?)
+            ON CONFLICT(spiffe_id) DO UPDATE SET
+                max_version = CASE
+                    WHEN excluded.max_version > card_version_watermarks.max_version
+                    THEN excluded.max_version
+                    ELSE card_version_watermarks.max_version
+                END
+            """,
+            (card.spiffe_id, int(card.version)),
+        )
+        self._db_conn.commit()
+
+    def _persist_quarantine_locked(self, spiffe_id: str, now_ts: float) -> None:
+        if self._db_conn is None:
+            return
+        self._db_conn.execute(
+            """
+            INSERT OR REPLACE INTO quarantined_workloads (spiffe_id, quarantined_at)
+            VALUES (?, ?)
+            """,
+            (spiffe_id, float(now_ts)),
+        )
+        self._db_conn.commit()
+
+    def _delete_expired_card_locked(self, spiffe_id: str, now_ts: float) -> None:
+        if self._db_conn is None:
+            return
+        self._db_conn.execute(
+            "DELETE FROM agent_cards WHERE spiffe_id = ? AND expires_at <= ?",
+            (spiffe_id, float(now_ts)),
+        )
+        self._db_conn.commit()
+
+    def is_storage_healthy(self) -> bool:
+        with self._lock:
+            if self.storage_path is None:
+                return True
+            if self._db_conn is None:
+                return False
+            try:
+                self._db_conn.execute("SELECT 1").fetchone()
+                return True
+            except Exception:
+                return False
+
+    def card_count(self) -> int:
+        now_ts = time.time()
+        with self._lock:
+            return sum(1 for c in self._cards.values() if c.expires_at > now_ts)
 
     def _http_verify_kwarg(
         self,
@@ -207,13 +428,23 @@ class AgentDirectoryService:
 
     def register_card_direct(self, raw_card: Dict[str, Any]) -> AgentCard:
         """Validate and store a signed AgentCard (enforcing local_trust_domain when configured)."""
+        if isinstance(raw_card, Mapping):
+            raw_td = str(raw_card.get("trust_domain") or "").strip().lower()
+            if raw_td and not self.trust_resolver.has_domain(raw_td):
+                raise AgentCardError(
+                    f"Direct registration rejected: untrusted or unconfigured domain {raw_td!r}"
+                )
         card = AgentCard.from_dict_and_verify(
             raw_card,
             self.trust_resolver,
             allowed_locator_cidrs=self.allowed_locator_cidrs,
         )
+        if not self.trust_resolver.has_domain(card.trust_domain):
+            raise AgentCardError(
+                f"Direct registration rejected: untrusted or unconfigured domain {card.trust_domain!r}"
+            )
         if (
-            self.registry_mode != "centralized"
+            not self._is_shared_registry
             and self.local_trust_domain is not None
             and card.trust_domain != self.local_trust_domain
         ):
@@ -231,12 +462,18 @@ class AgentDirectoryService:
                     f"Workload {card.spiffe_id!r} is quarantined and cannot re-register"
                 )
             existing = self._cards.get(card.spiffe_id)
-            if existing is not None and card.version <= existing.version:
+            highwater = max(
+                existing.version if existing is not None else 0,
+                self._max_versions.get(card.spiffe_id, 0),
+            )
+            if highwater > 0 and card.version <= highwater:
                 raise AgentCardError(
                     f"AgentCard version rollback rejected for {card.spiffe_id!r}: "
-                    f"v{card.version} <= existing v{existing.version}"
+                    f"v{card.version} <= existing v{highwater}"
                 )
             self._cards[card.spiffe_id] = card
+            self._max_versions[card.spiffe_id] = max(highwater, int(card.version))
+            self._persist_card_locked(card)
         return card
 
     def ingest_federated_card(
@@ -262,14 +499,19 @@ class AgentDirectoryService:
             raise AgentCardError(f"Federated workload {card.spiffe_id!r} is quarantined")
         with self._lock:
             existing = self._cards.get(card.spiffe_id)
-            if existing is not None:
-                if card.version < existing.version:
-                    raise AgentCardError(
-                        f"Federated AgentCard version rollback rejected for {card.spiffe_id!r}"
-                    )
-                if card.version == existing.version:
-                    return existing
+            highwater = max(
+                existing.version if existing is not None else 0,
+                self._max_versions.get(card.spiffe_id, 0),
+            )
+            if existing is not None and card.version == existing.version:
+                return existing
+            if highwater > 0 and card.version <= highwater:
+                raise AgentCardError(
+                    f"Federated AgentCard version rollback rejected for {card.spiffe_id!r}"
+                )
             self._cards[card.spiffe_id] = card
+            self._max_versions[card.spiffe_id] = max(highwater, int(card.version))
+            self._persist_card_locked(card)
         return card
 
     def _ingest_gossip_descriptors(self, raw_list: Any) -> int:
@@ -384,8 +626,10 @@ class AgentDirectoryService:
 
     def quarantine_workload(self, spiffe_id: str) -> bool:
         """Mark a workload as QUARANTINED so discovery immediately excludes it."""
+        now_ts = time.time()
         with self._lock:
             self._quarantined_spiffe_ids.add(spiffe_id)
+            self._persist_quarantine_locked(spiffe_id, now_ts)
             return spiffe_id in self._cards
 
     def discover_cards(
@@ -404,6 +648,11 @@ class AgentDirectoryService:
                 if spiffe_id in excluded:
                     continue
                 if card.expires_at <= ts:
+                    continue
+                if (
+                    self.registry_mode == "platform"
+                    and not self.trust_resolver.has_domain(card.trust_domain)
+                ):
                     continue
                 is_quarantined = (
                     spiffe_id in self._quarantined_spiffe_ids
@@ -459,11 +708,11 @@ class AgentDirectoryService:
             "/v1/federation/descriptors",
         ):
             return self._dispatch(req)
-        if self.registry_mode == "centralized":
+        if self._is_shared_registry:
             if req.method == "GET" and req.path in ("/v1/agents/discover", "/v1/agents/get"):
                 return self._dispatch(req)
             if req.method == "POST" and req.path in ("/v1/agents/register", "/v1/agents/quarantine"):
-                if req.path == "/v1/agents/register" and req.peer_spiffe_id:
+                if req.path == "/v1/agents/register":
                     body = req.json()
                     card_payload = body.get("agent_card", body)
                     raw_sid = (
@@ -471,17 +720,15 @@ class AgentDirectoryService:
                         if isinstance(card_payload, Mapping)
                         else ""
                     )
-                    peer_sp = SpiffeId.parse(req.peer_spiffe_id)
-                    if (
-                        raw_sid
-                        and req.peer_spiffe_id != raw_sid
-                        and peer_sp.path != "/ns/sys/sa/directory"
-                    ):
+                    if req.peer_spiffe_id and req.peer_spiffe_id != raw_sid:
                         return (
                             403,
                             {
                                 "error": "mtls_card_spiffe_mismatch",
-                                "detail": f"mTLS peer {req.peer_spiffe_id!r} cannot register card for {raw_sid!r}",
+                                "detail": (
+                                    f"mTLS peer {req.peer_spiffe_id!r} cannot register or overwrite "
+                                    f"card owned by {raw_sid!r}"
+                                ),
                             },
                             {},
                         )
@@ -525,9 +772,78 @@ class AgentDirectoryService:
                 {},
             )
 
+        if (
+            self.registry_mode == "platform"
+            and self._federation_http is not None
+            and not req.peer_spiffe_id
+            and req.method == "POST"
+            and req.path
+            in (
+                "/v1/agents/register",
+                "/v1/agents/quarantine",
+                "/v1/federation/notify",
+                "/v1/federation/descriptors",
+            )
+        ):
+            return (
+                403,
+                {
+                    "error": "mtls_required_for_platform_write",
+                    "detail": (
+                        f"Standalone discovery platform requires mTLS 1.3 client authentication for {req.method} {req.path}"
+                    ),
+                },
+                {},
+            )
+
         if req.method == "POST" and req.path == "/v1/agents/register":
             body = req.json()
-            card_payload = body.get("agent_card", body)
+            card_payload = body.get("agent_card", body) if isinstance(body, Mapping) else None
+            if not isinstance(card_payload, Mapping):
+                return 403, {"error": "invalid_agent_card_payload"}, {}
+            if req.peer_spiffe_id:
+                raw_sid = str(card_payload.get("spiffe_id") or "").strip()
+                raw_ctd = str(card_payload.get("trust_domain") or "").strip().lower()
+                try:
+                    peer_sp = SpiffeId.parse(req.peer_spiffe_id)
+                except IdentityError:
+                    return 403, {"error": "invalid_peer_spiffe_id"}, {}
+                if self._is_shared_registry:
+                    if peer_sp.uri != raw_sid:
+                        return (
+                            403,
+                            {
+                                "error": "mtls_card_spiffe_mismatch",
+                                "detail": (
+                                    f"mTLS peer {peer_sp.uri!r} cannot register or overwrite "
+                                    f"card owned by {raw_sid!r}"
+                                ),
+                            },
+                            {},
+                        )
+                else:
+                    if peer_sp.path == "/ns/sys/sa/directory":
+                        if raw_ctd and peer_sp.trust_domain != raw_ctd:
+                            return (
+                                403,
+                                {
+                                    "error": "cross_domain_directory_overwrite_forbidden",
+                                    "detail": (
+                                        f"Directory peer {peer_sp.uri!r} cannot register cards "
+                                        f"for foreign trust_domain {raw_ctd!r}"
+                                    ),
+                                },
+                                {},
+                            )
+                    elif peer_sp.uri != raw_sid:
+                        return (
+                            403,
+                            {
+                                "error": "mtls_card_spiffe_mismatch",
+                                "detail": f"mTLS peer {peer_sp.uri!r} cannot register card for {raw_sid!r}",
+                            },
+                            {},
+                        )
             try:
                 card = self.register_card_direct(card_payload)
             except AgentCardError as exc:
@@ -576,6 +892,35 @@ class AgentDirectoryService:
                     reporter_uri = str(svid_claims["sub"])
 
                 target_spiffe = SpiffeId.parse(str(cmd["target_spiffe_id"]))
+                if req.peer_spiffe_id:
+                    peer_q_sp = SpiffeId.parse(req.peer_spiffe_id)
+                    if peer_q_sp.trust_domain != target_spiffe.trust_domain:
+                        return (
+                            403,
+                            {
+                                "error": "cross_domain_quarantine_forbidden",
+                                "detail": (
+                                    f"mTLS peer {peer_q_sp.uri!r} cannot quarantine "
+                                    f"foreign-domain target {target_spiffe.uri!r}"
+                                ),
+                            },
+                            {},
+                        )
+                    if (
+                        auth_mode != "domain_authority"
+                        and peer_q_sp.path != "/ns/sys/sa/directory"
+                        and peer_q_sp.uri != reporter_uri
+                    ):
+                        return (
+                            403,
+                            {
+                                "error": "mtls_quarantine_reporter_mismatch",
+                                "detail": (
+                                    f"mTLS peer {peer_q_sp.uri!r} mismatches signed reporter {reporter_uri!r}"
+                                ),
+                            },
+                            {},
+                        )
                 now_ts = time.time()
                 iat_val = require_finite_timestamp(cmd.get("iat"), "iat")
                 if abs(now_ts - iat_val) > 30.0:
@@ -745,16 +1090,34 @@ class AgentDirectoryService:
 
         if req.method == "GET" and req.path == "/v1/agents/get":
             spiffe_id = str(req.query.get("spiffe_id", ""))
+            now_get = time.time()
             with self._lock:
                 card = self._cards.get(spiffe_id)
                 quarantined = spiffe_id in self._quarantined_spiffe_ids
-            if card is None and self._resolve_peer_directory_targets():
+                had_watermark = spiffe_id in self._max_versions
+            if (card is None or card.expires_at <= now_get) and self._resolve_peer_directory_targets():
                 self.sync_from_federation_peers()
+                now_get = time.time()
                 with self._lock:
                     card = self._cards.get(spiffe_id)
                     quarantined = spiffe_id in self._quarantined_spiffe_ids
+                    had_watermark = spiffe_id in self._max_versions
             if card is None:
+                if had_watermark:
+                    return 404, {"error": "card_expired", "spiffe_id": spiffe_id}, {}
                 return 404, {"error": "not_found", "spiffe_id": spiffe_id}, {}
+            if card.expires_at <= now_get:
+                with self._lock:
+                    cur_c = self._cards.get(spiffe_id)
+                    if cur_c is not None and cur_c.expires_at <= now_get:
+                        self._cards.pop(spiffe_id, None)
+                        self._delete_expired_card_locked(spiffe_id, now_get)
+                return 404, {"error": "card_expired", "spiffe_id": spiffe_id}, {}
+            if (
+                self.registry_mode == "platform"
+                and not self.trust_resolver.has_domain(card.trust_domain)
+            ):
+                return 404, {"error": "domain_untrusted", "spiffe_id": spiffe_id}, {}
             if self._is_workload_quarantined(spiffe_id):
                 quarantined = True
             return (
@@ -815,6 +1178,8 @@ class AgentDirectoryClient:
         allowed_locator_cidrs: Optional[Iterable[str] | str] = None,
         locator_provider: Optional[Callable[[], Iterable[Any]]] = None,
         mtls_bundle: Optional[WorkloadMTLSBundle] = None,
+        expected_spiffe_id: Optional[str] = None,
+        platform_targets: Optional[Iterable[Tuple[str, Optional[str]]]] = None,
     ) -> None:
         if trust_resolver is None:
             raise TypeError("AgentDirectoryClient requires trust_resolver")
@@ -825,22 +1190,56 @@ class AgentDirectoryClient:
         self.allowed_locator_cidrs = allowed_locator_cidrs
         self.locator_provider = locator_provider
         self.mtls_bundle = mtls_bundle
+        self.expected_spiffe_id: Optional[str] = (
+            str(expected_spiffe_id).strip() if expected_spiffe_id and str(expected_spiffe_id).strip() else None
+        )
+        norm_pt: List[Tuple[str, Optional[str]]] = []
+        for u_raw, sid_raw in platform_targets or ():
+            u_clean = str(u_raw or "").strip().rstrip("/")
+            if u_clean:
+                norm_pt.append(
+                    (
+                        u_clean,
+                        str(sid_raw).strip() if sid_raw and str(sid_raw).strip() else self.expected_spiffe_id,
+                    )
+                )
+        self.platform_targets: Tuple[Tuple[str, Optional[str]], ...] = tuple(norm_pt)
 
     def _candidate_targets(self) -> List[Tuple[str, Optional[str]]]:
         targets: List[Tuple[str, Optional[str]]] = []
+        for p_url, p_sid in self.platform_targets:
+            if p_url and all(x != p_url for x, _ in targets):
+                targets.append((p_url, p_sid))
+        if (
+            self.directory_url
+            and self.directory_url.startswith("https://")
+            and self.expected_spiffe_id
+            and all(x != self.directory_url for x, _ in targets)
+        ):
+            targets.append((self.directory_url, self.expected_spiffe_id))
         if self.locator_provider is not None:
             for item in self.locator_provider() or ():
                 if isinstance(item, str):
                     u = item.strip().rstrip("/")
                     if u and all(x != u for x, _ in targets):
-                        targets.append((u, None))
+                        targets.append((u, self.expected_spiffe_id if u.startswith("https://") else None))
+                elif isinstance(item, tuple) and len(item) == 2:
+                    u = str(item[0] or "").strip().rstrip("/")
+                    sid_t = str(item[1]).strip() if item[1] else None
+                    if u and all(x != u for x, _ in targets):
+                        targets.append((u, sid_t))
                 else:
                     orig = str(getattr(item, "origin_url", "")).strip().rstrip("/")
                     sid = getattr(item, "spiffe_id", None)
                     if orig and all(x != orig for x, _ in targets):
-                        targets.append((orig, str(sid) if sid else None))
+                        targets.append((orig, str(sid) if sid else self.expected_spiffe_id))
         if self.directory_url and all(x != self.directory_url for x, _ in targets):
-            targets.append((self.directory_url, None))
+            targets.append(
+                (
+                    self.directory_url,
+                    self.expected_spiffe_id if self.directory_url.startswith("https://") else None,
+                )
+            )
         if not targets:
             raise AgentCardError("No Yellow Pages / AgentDirectory URL or locator available")
         return targets
@@ -869,19 +1268,30 @@ class AgentDirectoryClient:
         json_body: Optional[Mapping[str, Any]] = None,
     ) -> httpx.Response:
         last_exc: Optional[Exception] = None
-        for base_url, exp_spiffe in self._candidate_targets():
-            full_url = f"{base_url}{path}"
-            try:
-                with httpx.Client(
-                    verify=self._verify_kwarg(full_url, exp_spiffe),
-                    timeout=self.timeout,
-                    trust_env=False,
-                ) as client:
-                    if method == "GET":
-                        return client.get(full_url, params=params)
-                    return client.post(full_url, json=json_body)
-            except Exception as exc:
-                last_exc = exc
+        targets = self._candidate_targets()
+        for attempt in range(3):
+            for base_url, exp_spiffe in targets:
+                full_url = f"{base_url}{path}"
+                try:
+                    with httpx.Client(
+                        verify=self._verify_kwarg(full_url, exp_spiffe),
+                        timeout=self.timeout,
+                        trust_env=False,
+                    ) as client:
+                        if method == "GET":
+                            return client.get(full_url, params=params)
+                        return client.post(full_url, json=json_body)
+                except Exception as exc:
+                    last_exc = exc
+            if (
+                attempt < 2
+                and isinstance(last_exc, httpx.ConnectError)
+                and "ALERT" not in str(last_exc).upper()
+                and "VERIFY_FAILED" not in str(last_exc).upper()
+            ):
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            break
         assert last_exc is not None
         raise last_exc
 

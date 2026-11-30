@@ -47,6 +47,8 @@ Usage:
 Subcommands:
   preflight         Run host LAN IP, local port, LLM, and seed clock-skew preflight checks
   deploy            Build image, create lctmh-* role cluster(s), start locator-agent, and print anchors
+  deploy-platform   Deploy standalone neutral discovery platform (org-platform.io: --runtime native [<50MB] | k8s)
+  platform-server   Manage native single-process discovery platform (--status, --stop, --add-trust-anchor, --add-seed)
   locator           Inspect own + learned signed domain descriptors and workload locators (`locator show`)
   seeds             Manage untrusted bootstrap seed endpoints (`seeds list|add|remove <ip:port>`)
   trust             Manage SSH-style SHA-256 domain trust anchors (`show|add|remove|import|fetch`)
@@ -76,6 +78,13 @@ case "${SUB}" in
     ;;
   deploy)
     exec bash "${MH_DIR}/deploy-role.sh" "$@"
+    ;;
+  deploy-platform)
+    exec bash "${MH_DIR}/deploy-platform.sh" "$@"
+    ;;
+  platform-server)
+    PY_BIN="$(resolve_python)"
+    exec "${PY_BIN}" -m lineage.registry.platform_server "$@"
     ;;
   fault)
     exec bash "${MH_DIR}/fault.sh" "$@"

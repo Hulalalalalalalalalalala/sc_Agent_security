@@ -44,18 +44,20 @@ from lineage.common.locators import (
 )
 from lineage.multihost.mdns_discovery import MDNSSeedBroadcaster
 
-ROLE_ORDER: Tuple[str, ...] = ("alpha", "beta", "pay", "audit")
+ROLE_ORDER: Tuple[str, ...] = ("alpha", "beta", "pay", "audit", "platform")
 ROLE_TO_NAMESPACE: Dict[str, str] = {
     "alpha": "lineage-alpha",
     "beta": "lineage-beta",
     "pay": "lineage-pay",
     "audit": "lineage-audit",
+    "platform": "lineage-platform",
 }
 ROLE_TO_DOMAIN: Dict[str, str] = {
     "alpha": "org-alpha.io",
     "beta": "org-beta.io",
     "pay": "org-payment.io",
     "audit": "org-audit.io",
+    "platform": "org-platform.io",
 }
 
 _VIRTUAL_WIN_ADAPTER_KEYWORDS: Tuple[str, ...] = (
@@ -1018,7 +1020,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.set_role_ip:
         r = args.role.strip().lower()
         if r not in ROLE_TO_NAMESPACE or not args.advertise_ip.strip():
-            print("ERROR: --set-role-ip requires --role <alpha|beta|pay|audit> and --advertise-ip <IPv4>", file=sys.stderr)
+            print("ERROR: --set-role-ip requires --role <alpha|beta|pay|audit|platform> and --advertise-ip <IPv4>", file=sys.stderr)
             return 2
         validated = [
             item["host"]
@@ -1041,7 +1043,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.clear_role_ip:
         r = args.role.strip().lower()
         if r not in ROLE_TO_NAMESPACE:
-            print("ERROR: --clear-role-ip requires --role <alpha|beta|pay|audit>", file=sys.stderr)
+            print("ERROR: --clear-role-ip requires --role <alpha|beta|pay|audit|platform>", file=sys.stderr)
             return 2
         ovrs = load_role_overrides(sdir)
         ovrs.pop(r, None)

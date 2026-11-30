@@ -19,6 +19,7 @@
 | **Machine 2** | `beta` (`lctmh-beta`) | `org-beta.io` | `10.242.0.0/16` / `10.98.0.0/16` | `ca_federation`、`ca_audit`、`directory_federation`（`centralized` 黄页模式下自动省略）、`revocation_federation`、`flight-specialist`、`hotel-specialist-primary`、`hotel-specialist-backup` | `ca_federation` 只读 HTTP + `ca_audit` 双向 mTLS 1.3 + 控制面与 A2A 业务端口双向 mTLS 1.3 |
 | **Machine 3** | `pay` (`lctmh-pay`) | `org-payment.io` | `10.243.0.0/16` / `10.99.0.0/16` | `ca_federation`、`ca_audit`、`directory_federation`（`centralized` 黄页模式下自动省略）、`revocation_federation`、`settlement-converger`、`travel-ops-mcp`、`payment-vault-mcp` | `ca_federation` 只读 HTTP + `ca_audit` 双向 mTLS 1.3 + 双向 mTLS 1.3 控制面、A2A 汇聚器与签名 MCP 工具服务 |
 | **Machine 4** | `audit` (`lctmh-audit`) | `org-audit.io` | `10.244.0.0/16` / `10.100.0.0/16` | `ca_federation`、`audit_collector` | `ca_federation`：只读 HTTP 发布 `audit-ca` X.509 根签名描述符<br>`audit_collector`：无签名密钥（Keyless）TLS 1.3 服务端认证（固定 `spiffe://org-audit.io/ns/lineage-audit/sa/audit-collector`） |
+| **Machine 4（或任意机器旁路部署）** | `platform`（默认 `--runtime native` 单进程 ~50MB，或 `--runtime k8s` `lctmh-platform`） | `org-platform.io` | `10.245.0.0/16` / `10.101.0.0/16`（仅 K8s 模式） | `ca_federation`（默认 `:30500`）、`discovery_platform`（默认 `:30501`） | **中立轻量级跨域智能体发现平台（Milestone 14）**：完全剥离 `alpha-directory`，`alpha`/`beta`/`pay` 作为 100% 对等客户端经双向 mTLS 1.3（`spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform`）注册/查询 `AgentCard`，SQLite WAL（`cards.sqlite3`）持久化且重启零丢失；不持有任何业务域私钥或令牌签发权 |
 
 **端口与平台边界说明**：
 1. **无全局固定端口约定**：端口号完全是每台机器的本地部署决策（`preflight.sh` 与 `deploy-role.sh` 会自动检测本机已被占用的 TCP 端口并在 `30000–32767` 范围内选择空闲端口，也可通过 `--base-port <N>` 或 `--port-override <slot=port>` 显式指定），最终端口通过签名描述符与签名 `AgentCard` 动态通告给对端。
@@ -264,11 +265,62 @@ bash lineage/scripts/multihost.sh deploy --roles alpha,beta,pay --topology works
 bash lineage/scripts/multihost.sh pi-demo --output-dir ./pi-results
 ```
 
-### 5.5 安全清理（`teardown.sh`）
-在每台参与实验的机器上执行以下命令，仅删除本机 `lctmh-*` 集群并干净停止后台 `locator-agent.py` 守护进程，绝不触碰任何其他 Docker 容器或既有实验环境：
+### 5.5 独立中立轻量级跨域发现平台（`platform` / `org-platform.io`，Milestone 14）
+
+自 Milestone 14 起，跨域公共目录彻底从 `alpha`（`alpha-directory`）解耦为独立的**中立跨域智能体发现平台（`org-platform.io`）**。在 `--registry-mode platform` 下，`alpha` **不再部署任何 `alpha-directory` 组件**，`alpha`、`beta`、`pay` 及未来新增业务域均为完全对等的客户端。
+
+#### 轻量化推荐架构组合（笔记本多机实验零卡顿配置）
+- **发现平台 `--runtime native`（默认推荐）**：单 Python 进程直接运行 `lineage.registry.platform_server`（内存仅 **~45–50 MB**，启动 **< 1s**，**无需额外拉起 Kind / Docker 集群**），在 `~/.cache/lct-platform`（`0700`）持久化 SQLite WAL `cards.sqlite3`、`ca_state.json`（`0600`）与热加载 `trust_anchors.json`；若需完整 K8s 一致性，也可切换 `--runtime k8s`（仅含精简 `platform-ca` + 带 PVC `/var/lib/lct-directory` 的 `discovery-platform`，无 Keycloak / 撤销 / Sidecar 冗余）。
+- **业务域按需减负**：内存紧张的机器传 `--sts-engine lightweight`（省去 ~700 MB Keycloak JVM）+ `--audit-mode decentralized`（省去中心 `audit` 集群）+ 轻量级本地 `qwen2.5:3b`（或通过 `--llm-url` / `--llm-api-key-file` 调云端 API）。
+
+#### 方式 A：四台独立物理机部署（Machine 4 运行中立 `platform`，Machines 1–3 对等运行 `alpha` / `beta` / `pay`）
+
+```bash
+# 1. 在 Machine 4 启动超轻量单进程中立发现平台（<1s 就绪，自动打印 --discovery-platform-url 与 org-platform.io 信任锚）
+bash lineage/multihost/deploy-platform.sh --runtime native
+#    （若希望以精简 Kind 集群 + PVC 运行，改为：bash lineage/multihost/deploy-platform.sh --runtime k8s）
+
+# 2. 在 Machine 1 (alpha)、Machine 2 (beta)、Machine 3 (pay) 以 100% 对等客户端参数部署（alpha 内零 alpha-directory！）
+bash lineage/scripts/multihost.sh deploy --roles alpha --topology workspace \
+  --registry-mode platform --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
+bash lineage/scripts/multihost.sh deploy --roles beta --topology workspace \
+  --registry-mode platform --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
+bash lineage/scripts/multihost.sh deploy --roles pay --topology workspace \
+  --registry-mode platform --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
+
+# 3. 汇总 4 个域（org-platform.io + org-alpha.io + org-beta.io + org-payment.io）的信任锚至 anchors.txt：
+#    - 在 Machines 1–3 导入锚点：
+bash lineage/scripts/multihost.sh trust import anchors.txt --yes
+#    - 在 Machine 4 授权业务域锚点并添加至少一个业务域种子（支持热加载，无需重启发现平台）：
+bash lineage/scripts/multihost.sh trust import anchors.txt --yes --roles platform
+bash lineage/scripts/multihost.sh seeds add <M1_IP>:30100 --roles platform
+```
+
+#### 方式 B：三机部署 / 单机旁路合设（在任意现有主机旁路运行独立 `platform`）
+
+```bash
+# 在 Machine 1（或任意主机）旁路启动独立单进程发现平台（默认占用 30500/30501，与 lctmh-alpha 30100+ 完全隔离）
+bash lineage/multihost/deploy-platform.sh --runtime native
+
+# 查看运行状态与持久化卡片数 / 停止单进程发现平台：
+bash lineage/multihost/deploy-platform.sh --status
+bash lineage/multihost/deploy-platform.sh --stop
+```
+
+#### 新信任域（例如 `org-gamma.io`）接入职责边界矩阵
+
+| 操作角色 | 必须完成的配置项 | 安全边界保证 |
+| :--- | :--- | :--- |
+| **发现平台管理员（Platform Admin，`org-platform.io`）** | 1. 核验并钉扎新域根公钥指纹：<br>`multihost.sh trust add org-gamma.io sha256:<GAMMA_SPKI>:<GAMMA_JWKS> --roles platform`<br>（或 `platform-server --add-trust-anchor org-gamma.io sha256:...`）<br>2. 添加新域只读 CA 种子：<br>`multihost.sh seeds add <GAMMA_IP>:<GAMMA_CA_PORT> --roles platform` | 平台**零业务域私钥、零 SVID/LCT 签发权限**；强制 `peer_spiffe_id == card.spiffe_id` 防跨同侪/跨域覆写；强制同域身份才可隔离本域卡片；SQLite WAL 单调版本号防重放回滚 |
+| **新业务域管理员（New Domain Admin，`org-gamma.io`）** | 1. 部署本域自治 CA 与业务工作负载，传入统一平台参数：<br>`--registry-mode platform --discovery-platform-url https://<PLAT_IP>:30501 --discovery-platform-spiffe-id spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform --discovery-platform-domain org-platform.io --seed <PLAT_IP>:30500`<br>2. 在本域钉扎 `org-platform.io` 信任锚及拟协作的对端业务域信任锚 | 新域私钥 100% 留在本域内存/Secret；客户端 Sidecar 每次拉取 `AgentCard` 后独立重验目标域 CA 链与卡片 JWS 签名，随后经双向 mTLS 1.3 **点对点直连目标 Agent Sidecar**（平台绝不转发业务流量或 LCT 令牌） |
+
+### 5.6 安全清理（`teardown.sh`）
+在每台参与实验的机器上执行以下命令，仅删除本机 `lctmh-*` 集群（若指定 `platform` 或 `all` 同时停止本机原生 `platform_server` 守护进程）并干净停止后台 `locator-agent.py` 守护进程，绝不触碰任何其他 Docker 容器或既有实验环境：
 
 ```bash
 bash lineage/scripts/multihost.sh teardown
+# 仅清理独立发现平台（保留正在运行的 lctmh-alpha 等业务集群）：
+bash lineage/scripts/multihost.sh teardown --roles platform
 ```
 
 ---

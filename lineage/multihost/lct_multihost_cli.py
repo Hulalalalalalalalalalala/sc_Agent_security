@@ -88,17 +88,42 @@ def _scrub(obj: Any) -> Any:
     return base
 
 
-def _detect_local_lctmh_roles(roles_arg: Optional[str] = None) -> Tuple[str, ...]:
-    if roles_arg and roles_arg.strip():
-        return parse_roles_csv(roles_arg)
+def _get_kind_clusters() -> set[str]:
     out = subprocess.run(
         ["kind", "get", "clusters"], capture_output=True, text=True, check=False
     )
-    clusters = set((out.stdout or "").splitlines())
-    found = tuple(r for r in ROLE_ORDER if f"lctmh-{r}" in clusters)
+    return {ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()}
+
+
+def _is_native_platform_only(role: str) -> bool:
+    if role != "platform":
+        return False
+    if "lctmh-platform" in _get_kind_clusters():
+        return False
+    from lineage.registry.platform_server import default_platform_data_dir
+
+    ddir = default_platform_data_dir()
+    return (ddir / "ca_state.json").is_file() or (ddir / "platform_info.json").is_file()
+
+
+def _detect_local_lctmh_roles(roles_arg: Optional[str] = None) -> Tuple[str, ...]:
+    if roles_arg and roles_arg.strip():
+        return parse_roles_csv(roles_arg)
+    clusters = _get_kind_clusters()
+    found_list = [r for r in ROLE_ORDER if f"lctmh-{r}" in clusters]
+    if "platform" not in found_list:
+        from lineage.registry.platform_server import (
+            default_platform_data_dir,
+            read_native_platform_status,
+        )
+
+        ddir = default_platform_data_dir()
+        if (ddir / "platform.pid").is_file() and read_native_platform_status(ddir).get("running"):
+            found_list.append("platform")
+    found = tuple(found_list)
     if not found:
         raise RuntimeError(
-            "No local lctmh-* Kind clusters found on this machine (specify --roles if needed)."
+            "No local lctmh-* Kind clusters (or running native lct-platform) found on this machine (specify --roles if needed)."
         )
     return found
 
@@ -263,6 +288,15 @@ def _write_configmap_data(
 
 
 def _read_local_cluster_own_anchor(role: str) -> Optional[str]:
+    if _is_native_platform_only(role):
+        from lineage.registry.platform_server import default_platform_data_dir
+
+        ca_f = default_platform_data_dir() / "ca_state.json"
+        if ca_f.is_file():
+            try:
+                return str(json.loads(ca_f.read_text(encoding="utf-8")).get("trust_anchor") or "") or None
+            except Exception:
+                return None
     spec = ROLE_SPECS[role]
     sec_name = "audit-ca-keys" if role == "audit" else f"{spec.ca_short_prefix}-ca-keys"
     res = subprocess.run(
@@ -305,6 +339,33 @@ def _write_configmap_anchors(
     _write_configmap_data(
         kube_context, namespace, "lct-trust-anchors", data, "anchor-sync-ts"
     )
+
+
+def _read_role_anchors(role: str) -> Dict[str, str]:
+    if _is_native_platform_only(role):
+        from lineage.registry.platform_server import (
+            default_platform_data_dir,
+            load_trust_anchors_json,
+        )
+
+        return load_trust_anchors_json(default_platform_data_dir())
+    spec = ROLE_SPECS[role]
+    return _read_configmap_anchors(spec.kube_context, spec.namespace)
+
+
+def _write_role_anchors(role: str, data: Dict[str, str]) -> str:
+    if _is_native_platform_only(role):
+        from lineage.registry.platform_server import (
+            default_platform_data_dir,
+            save_trust_anchors_json,
+        )
+
+        ddir = default_platform_data_dir()
+        save_trust_anchors_json(ddir, data)
+        return f"native:{ddir}"
+    spec = ROLE_SPECS[role]
+    _write_configmap_anchors(spec.kube_context, spec.namespace, data)
+    return f"{spec.cluster_name}/{spec.namespace}"
 
 
 def _parse_anchor_batch_file(file_path: Path) -> Dict[str, str]:
@@ -356,9 +417,7 @@ def _handle_trust_cmd(args: argparse.Namespace) -> int:
             out[spec.cluster_name] = {
                 "own_trust_domain": spec.trust_domain,
                 "own_trust_anchor": _read_local_cluster_own_anchor(r),
-                "pinned_peer_anchors": _read_configmap_anchors(
-                    spec.kube_context, spec.namespace
-                ),
+                "pinned_peer_anchors": _read_role_anchors(r),
             }
         print(json.dumps(out, indent=2))
         return 0
@@ -389,11 +448,11 @@ def _handle_trust_cmd(args: argparse.Namespace) -> int:
                     )
                     return 1
                 continue
-            cur = _read_configmap_anchors(spec.kube_context, spec.namespace)
+            cur = _read_role_anchors(r)
             cur[td] = norm_anchor
-            _write_configmap_anchors(spec.kube_context, spec.namespace, cur)
+            target_lbl = _write_role_anchors(r, cur)
             print(
-                f"[trust] Pinned {td} -> {norm_anchor} in {spec.cluster_name}/{spec.namespace} (hot-reload triggered)"
+                f"[trust] Pinned {td} -> {norm_anchor} in {target_lbl} (hot-reload triggered)"
             )
         return 0
 
@@ -401,11 +460,10 @@ def _handle_trust_cmd(args: argparse.Namespace) -> int:
         td = args.domain.strip().lower()
         roles = _detect_local_lctmh_roles(args.roles)
         for r in roles:
-            spec = ROLE_SPECS[r]
-            cur = _read_configmap_anchors(spec.kube_context, spec.namespace)
+            cur = _read_role_anchors(r)
             cur.pop(td, None)
-            _write_configmap_anchors(spec.kube_context, spec.namespace, cur)
-            print(f"[trust] Removed pin for {td} in {spec.cluster_name}/{spec.namespace}")
+            target_lbl = _write_role_anchors(r, cur)
+            print(f"[trust] Removed pin for {td} in {target_lbl}")
         return 0
 
     if t_sub == "import":
@@ -448,16 +506,16 @@ def _handle_trust_cmd(args: argparse.Namespace) -> int:
 
         for r in roles:
             spec = ROLE_SPECS[r]
-            cur = _read_configmap_anchors(spec.kube_context, spec.namespace)
+            cur = _read_role_anchors(r)
             pinned_count = 0
             for td, anc in sorted(batch.items()):
                 if td == spec.trust_domain:
                     continue
                 cur[td] = anc
                 pinned_count += 1
-            _write_configmap_anchors(spec.kube_context, spec.namespace, cur)
+            target_lbl = _write_role_anchors(r, cur)
             print(
-                f"[trust] Imported {pinned_count} peer anchor(s) into {spec.cluster_name}/{spec.namespace} (hot-reload triggered)"
+                f"[trust] Imported {pinned_count} peer anchor(s) into {target_lbl} (hot-reload triggered)"
             )
         return 0
 
@@ -574,54 +632,65 @@ def _handle_seeds_cmd(args: argparse.Namespace) -> int:
     s_sub = args.seeds_cmd
     roles = _detect_local_lctmh_roles(args.roles)
 
+    def _read_role_seeds(role: str) -> List[str]:
+        if _is_native_platform_only(role):
+            from lineage.registry.platform_server import (
+                default_platform_data_dir,
+                load_seeds_file,
+            )
+
+            return load_seeds_file(default_platform_data_dir())
+        spec_r = ROLE_SPECS[role]
+        return _read_cluster_seeds(spec_r.kube_context, spec_r.namespace)
+
+    def _write_role_seeds(role: str, cur_list: List[str]) -> str:
+        if _is_native_platform_only(role):
+            from lineage.registry.platform_server import (
+                default_platform_data_dir,
+                save_seeds_file,
+            )
+
+            ddir = default_platform_data_dir()
+            save_seeds_file(ddir, cur_list)
+            return f"native:{ddir}"
+        spec_r = ROLE_SPECS[role]
+        _write_configmap_data(
+            spec_r.kube_context,
+            spec_r.namespace,
+            "lct-bootstrap-seeds",
+            {"seeds": "\n".join(cur_list)},
+            "seed-sync-ts",
+        )
+        return f"{spec_r.cluster_name}/{spec_r.namespace}"
+
     if s_sub == "list":
         out: Dict[str, Any] = {}
         for r in roles:
             spec = ROLE_SPECS[r]
-            out[spec.cluster_name] = _read_cluster_seeds(
-                spec.kube_context, spec.namespace
-            )
+            out[spec.cluster_name] = _read_role_seeds(r)
         print(json.dumps(out, indent=2))
         return 0
 
     norm_inputs = [normalize_seed_endpoint(s) for s in args.endpoints]
     if s_sub == "add":
         for r in roles:
-            spec = ROLE_SPECS[r]
-            cur = _read_cluster_seeds(spec.kube_context, spec.namespace)
+            cur = _read_role_seeds(r)
             for ep in norm_inputs:
                 if ep not in cur:
                     cur.append(ep)
-            _write_configmap_data(
-                spec.kube_context,
-                spec.namespace,
-                "lct-bootstrap-seeds",
-                {"seeds": "\n".join(cur)},
-                "seed-sync-ts",
-            )
+            lbl = _write_role_seeds(r, cur)
             print(
-                f"[seeds] Updated {spec.cluster_name}/{spec.namespace}: seeds={cur} (hot-reload triggered)"
+                f"[seeds] Updated {lbl}: seeds={cur} (hot-reload triggered)"
             )
         return 0
 
     if s_sub == "remove":
         rm_set = set(norm_inputs)
         for r in roles:
-            spec = ROLE_SPECS[r]
-            cur = [
-                ep
-                for ep in _read_cluster_seeds(spec.kube_context, spec.namespace)
-                if ep not in rm_set
-            ]
-            _write_configmap_data(
-                spec.kube_context,
-                spec.namespace,
-                "lct-bootstrap-seeds",
-                {"seeds": "\n".join(cur)},
-                "seed-sync-ts",
-            )
+            cur = [ep for ep in _read_role_seeds(r) if ep not in rm_set]
+            lbl = _write_role_seeds(r, cur)
             print(
-                f"[seeds] Updated {spec.cluster_name}/{spec.namespace}: seeds={cur} (hot-reload triggered)"
+                f"[seeds] Updated {lbl}: seeds={cur} (hot-reload triggered)"
             )
         return 0
 
@@ -673,48 +742,107 @@ def _handle_locator_cmd(args: argparse.Namespace) -> int:
 
     for r in roles:
         spec = ROLE_SPECS[r]
-        cm_loc = _read_configmap_data(
-            spec.kube_context, spec.namespace, "lct-node-locator"
-        )
-        node_loc_obj: Dict[str, Any] = {}
-        if cm_loc.get("locator.json"):
-            try:
-                node_loc_obj = json.loads(cm_loc["locator.json"])
-            except Exception:
-                node_loc_obj = {}
-
-        pins = _read_configmap_anchors(spec.kube_context, spec.namespace)
-        own_anc = _read_local_cluster_own_anchor(r)
-        seeds = _read_cluster_seeds(spec.kube_context, spec.namespace)
-
-        ca_deploy = "audit-ca" if r == "audit" else f"{spec.ca_short_prefix}-ca"
-        desc_payload = _kubectl_exec_http_json(
-            spec.kube_context,
-            spec.namespace,
-            ca_deploy,
-            "http://127.0.0.1:8090/v1/federation/descriptors",
-        )
-        # For `audit`, `audit-collector` also learns peer descriptors from seeds; merge if newer
-        if r == "audit":
-            persisted_cm = _read_configmap_data(
-                spec.kube_context, spec.namespace, "lct-learned-descriptors"
+        if _is_native_platform_only(r):
+            from lineage.registry.platform_server import (
+                default_platform_data_dir,
+                load_seeds_file,
+                read_native_platform_status,
             )
-            if persisted_cm.get("descriptors.json"):
+
+            ddir = default_platform_data_dir()
+            nat_st = read_native_platform_status(ddir)
+            pins = _read_role_anchors(r)
+            own_anc = _read_local_cluster_own_anchor(r)
+            seeds = load_seeds_file(ddir)
+            desc_payload = None
+            dir_payload = None
+            if nat_st.get("running"):
                 try:
-                    p_obj = json.loads(persisted_cm["descriptors.json"])
-                    if isinstance(p_obj, Mapping) and isinstance(p_obj.get("descriptors"), list):
-                        existing_tds = {
-                            str(d.get("trust_domain"))
-                            for d in ((desc_payload or {}).get("descriptors") or [])
-                            if isinstance(d, Mapping)
-                        }
-                        merged = list((desc_payload or {}).get("descriptors") or [])
-                        for d in p_obj["descriptors"]:
-                            if isinstance(d, Mapping) and str(d.get("trust_domain")) not in existing_tds:
-                                merged.append(d)
-                        desc_payload = {"descriptors": merged}
+                    desc_payload = httpx.get(
+                        f"{str(nat_st['ca_bundle_url']).rstrip('/')}/v1/federation/descriptors",
+                        timeout=2.5,
+                        trust_env=False,
+                    ).json()
                 except Exception:
-                    pass
+                    desc_payload = None
+                try:
+                    dir_payload = httpx.get(
+                        f"{str(nat_st['health_url']).rstrip('/')}/v1/agents/discover?only_healthy=false",
+                        timeout=2.5,
+                        trust_env=False,
+                    ).json()
+                except Exception:
+                    dir_payload = None
+            node_loc_obj = {
+                "runtime": "native",
+                "running": bool(nat_st.get("running")),
+                "pid": nat_st.get("pid"),
+                "discovery_platform_url": nat_st.get("discovery_platform_url"),
+            }
+            seed_hints = [str(nat_st["ca_seed_endpoint"])] if nat_st.get("ca_seed_endpoint") else []
+        else:
+            cm_loc = _read_configmap_data(
+                spec.kube_context, spec.namespace, "lct-node-locator"
+            )
+            node_loc_obj = {}
+            if cm_loc.get("locator.json"):
+                try:
+                    node_loc_obj = json.loads(cm_loc["locator.json"])
+                except Exception:
+                    node_loc_obj = {}
+
+            pins = _read_configmap_anchors(spec.kube_context, spec.namespace)
+            own_anc = _read_local_cluster_own_anchor(r)
+            seeds = _read_cluster_seeds(spec.kube_context, spec.namespace)
+
+            ca_deploy = "audit-ca" if r == "audit" else f"{spec.ca_short_prefix}-ca"
+            desc_payload = _kubectl_exec_http_json(
+                spec.kube_context,
+                spec.namespace,
+                ca_deploy,
+                "http://127.0.0.1:8090/v1/federation/descriptors",
+            )
+            # For `audit` and `platform`, merge learned peer descriptors if newer
+            if r in ("audit", "platform"):
+                persisted_cm = _read_configmap_data(
+                    spec.kube_context, spec.namespace, "lct-learned-descriptors"
+                )
+                if persisted_cm.get("descriptors.json"):
+                    try:
+                        p_obj = json.loads(persisted_cm["descriptors.json"])
+                        if isinstance(p_obj, Mapping) and isinstance(p_obj.get("descriptors"), list):
+                            existing_tds = {
+                                str(d.get("trust_domain"))
+                                for d in ((desc_payload or {}).get("descriptors") or [])
+                                if isinstance(d, Mapping)
+                            }
+                            merged = list((desc_payload or {}).get("descriptors") or [])
+                            for d in p_obj["descriptors"]:
+                                if isinstance(d, Mapping) and str(d.get("trust_domain")) not in existing_tds:
+                                    merged.append(d)
+                            desc_payload = {"descriptors": merged}
+                    except Exception:
+                        pass
+            dir_payload = None
+            if r != "audit":
+                dir_deploy = (
+                    "discovery-platform"
+                    if r == "platform"
+                    else f"{spec.ca_short_prefix}-directory"
+                )
+                dir_payload = _kubectl_exec_http_json(
+                    spec.kube_context,
+                    spec.namespace,
+                    dir_deploy,
+                    "http://127.0.0.1:8091/v1/agents/discover?only_healthy=false",
+                )
+            ca_port = (node_loc_obj.get("ports") or {}).get("ca_federation")
+            adv_hosts = [
+                str(x.get("host"))
+                for x in (node_loc_obj.get("locators") or [])
+                if isinstance(x, Mapping) and x.get("host")
+            ]
+            seed_hints = [f"{h}:{ca_port}" for h in adv_hosts if ca_port]
 
         descriptors_summary: List[Dict[str, Any]] = []
         for raw_d in (desc_payload or {}).get("descriptors") or []:
@@ -750,13 +878,6 @@ def _handle_locator_cmd(args: argparse.Namespace) -> int:
 
         cards_summary: List[Dict[str, Any]] = []
         if r != "audit":
-            dir_deploy = f"{spec.ca_short_prefix}-directory"
-            dir_payload = _kubectl_exec_http_json(
-                spec.kube_context,
-                spec.namespace,
-                dir_deploy,
-                "http://127.0.0.1:8091/v1/agents/discover?only_healthy=false",
-            )
             for raw_c in (dir_payload or {}).get("agents") or []:
                 if not isinstance(raw_c, Mapping):
                     continue
@@ -773,14 +894,6 @@ def _handle_locator_cmd(args: argparse.Namespace) -> int:
                         "locators": raw_c.get("locators") or [],
                     }
                 )
-
-        ca_port = (node_loc_obj.get("ports") or {}).get("ca_federation")
-        adv_hosts = [
-            str(x.get("host"))
-            for x in (node_loc_obj.get("locators") or [])
-            if isinstance(x, Mapping) and x.get("host")
-        ]
-        seed_hints = [f"{h}:{ca_port}" for h in adv_hosts if ca_port]
 
         report["clusters"][spec.cluster_name] = {
             "role": r,
@@ -816,16 +929,44 @@ def _run_status_in_gateway() -> int:
         now_ts = time.time()
 
         control_checks: Dict[str, Any] = {}
-        for name, u in (
+        local_checks_spec: List[Tuple[str, str]] = [
             ("alpha-ca-local", f"{ALPHA_CA_URL}/healthz"),
-            ("alpha-directory-local", f"{ALPHA_DIR_URL}/healthz"),
             ("alpha-revocation-local", f"{ALPHA_REV_URL}/healthz"),
-        ):
+        ]
+        if ALPHA_DIR_URL:
+            local_checks_spec.insert(1, ("alpha-directory-local", f"{ALPHA_DIR_URL}/healthz"))
+        for name, u in local_checks_spec:
             try:
                 r = httpx.get(u, timeout=3.0)
                 control_checks[name] = {"url": u, "http_status": r.status_code}
             except Exception as exc:
                 control_checks[name] = {"url": u, "error": str(exc)}
+        if not ALPHA_DIR_URL:
+            plat_targets = gw.dir_client._candidate_targets()
+            if plat_targets:
+                for orig_u, exp_sp in plat_targets:
+                    try:
+                        rm_plat = gw.get_mtls(
+                            f"{orig_u}/healthz",
+                            expected_spiffe_id=exp_sp,
+                            timeout=3.0,
+                        )
+                        control_checks["discovery-platform"] = {
+                            "identity": exp_sp,
+                            "locator": orig_u,
+                            "http_status": rm_plat.status_code,
+                        }
+                        break
+                    except Exception as exc:
+                        control_checks["discovery-platform"] = {
+                            "identity": exp_sp,
+                            "locator": orig_u,
+                            "error": str(exc),
+                        }
+            else:
+                control_checks["discovery-platform"] = {
+                    "error": "no_discovery_platform_locator_resolved"
+                }
 
         domain_locator_resolution: Dict[str, Any] = {}
         if gw.descriptor_store is not None:
@@ -851,6 +992,26 @@ def _run_status_in_gateway() -> int:
                             break
                         except Exception as exc:
                             control_checks[f"{td}:ca_bundle"] = {
+                                "locator": f"{loc.host}:{loc.port}",
+                                "error": str(exc),
+                            }
+                    for loc in desc.get_locators("discovery_platform"):
+                        try:
+                            rm_dp = gw.get_mtls(
+                                f"{loc.origin_url}/healthz",
+                                expected_spiffe_id=loc.spiffe_id,
+                                timeout=3.0,
+                            )
+                            control_checks[f"{td}:discovery_platform"] = {
+                                "identity": loc.spiffe_id,
+                                "locator": f"{loc.host}:{loc.port}",
+                                "descriptor_version": desc.version,
+                                "http_status": rm_dp.status_code,
+                            }
+                            break
+                        except Exception as exc:
+                            control_checks[f"{td}:discovery_platform"] = {
+                                "identity": loc.spiffe_id,
                                 "locator": f"{loc.host}:{loc.port}",
                                 "error": str(exc),
                             }

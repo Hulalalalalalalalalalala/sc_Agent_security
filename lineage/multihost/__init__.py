@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "DEFAULT_DISCOVERY_PLATFORM_DOMAIN",
+    "DEFAULT_DISCOVERY_PLATFORM_SPIFFE_ID",
     "FORBIDDEN_HOST_PORTS",
     "NODEPORT_MAX",
     "NODEPORT_MIN",
@@ -22,6 +24,7 @@ __all__ = [
     "render_e2e_sync_service_manifest",
     "render_kind_cluster_config",
     "render_role_k8s_manifests",
+    "resolve_registry_config",
     "sanitize_coredns_corefile",
     "validate_ipv4_address",
 ]

@@ -49,6 +49,7 @@ from lineage.k8s.bootstrap_services import (
     _build_env_node_locator_watcher,
     _build_env_seed_store,
     _is_identity_addressing_enabled,
+    build_directory_client_from_env,
     create_ca_pop_jws,
     resolve_sa_token_path,
 )
@@ -76,8 +77,12 @@ PEER_CA_SPEC = os.environ.get(
     else f"org-beta.io={BETA_CA_URL},org-payment.io={PAYMENT_CA_URL}",
 )
 
+_GATEWAY_REG_MODE = os.environ.get("REGISTRY_MODE", "federated").strip().lower()
 ALPHA_DIR_URL = os.environ.get(
-    "ALPHA_DIR_URL", "http://alpha-directory.lineage-alpha.svc.cluster.local:8091"
+    "ALPHA_DIR_URL",
+    ""
+    if _GATEWAY_REG_MODE in ("platform", "standalone")
+    else "http://alpha-directory.lineage-alpha.svc.cluster.local:8091",
 )
 ALPHA_REV_URL = os.environ.get(
     "ALPHA_REV_URL", "http://alpha-revocation.lineage-alpha.svc.cluster.local:8092"
@@ -232,7 +237,12 @@ class GatewaySession:
             ),
         )
         self.ssl_ctx = self.mtls_bundle.build_client_ssl_context(check_hostname=True)
-        self.dir_client = AgentDirectoryClient(ALPHA_DIR_URL, self.resolver)
+        self.dir_client = build_directory_client_from_env(
+            ALPHA_DIR_URL,
+            self.resolver,
+            desc_store=self.descriptor_store,
+            mtls_bundle=self.mtls_bundle,
+        )
         self.rev_client = RevocationReplicaClient(ALPHA_REV_URL, self.resolver)
         self.audit_client = AuditCollectorClient(
             AUDIT_URL,

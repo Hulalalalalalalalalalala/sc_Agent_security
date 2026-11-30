@@ -156,6 +156,21 @@ class FederationBundleSyncer:
         with self._state_lock:
             self._verified_domains.pop(domain, None)
 
+    def register_verified_peer_bundle(
+        self, trust_domain: str, bundle: Mapping[str, Any], trust_anchor: str
+    ) -> None:
+        """Import an already pin-verified persisted peer bundle and track its verified anchor."""
+        td = trust_domain.strip().lower()
+        root_pem = extract_canonical_bundle_root_pem(bundle)
+        self.x509_trust_store.register_domain_root_pem(td, root_pem)
+        keys_list = bundle.get("keys") or []
+        if keys_list:
+            self.trust_resolver.register_bundle(bundle)
+        if not self.local_trust_domain or td != self.local_trust_domain:
+            with self._state_lock:
+                self._verified_domains[td] = trust_anchor
+                self._last_errors.pop(td, None)
+
     def apply_verified_descriptor(self, desc: SignedDomainDescriptor) -> None:
         """Import X.509 Root CA + JWKS from an already pin- and signature-verified descriptor."""
         td = desc.trust_domain
@@ -378,6 +393,20 @@ class FederationBundleSyncer:
                         f"Trust anchor pin changed for {td!r}; awaiting re-verification"
                     )
                 evicted_any = True
+        if self.require_pinned_anchors:
+            loaded_domains = set(self.trust_resolver.trusted_domains()) | set(
+                self.x509_trust_store.export_domain_pems().keys()
+            )
+            for td in loaded_domains:
+                if self.local_trust_domain and td == self.local_trust_domain:
+                    continue
+                if self.anchor_store.get_pin(td) is None:
+                    self._evict_peer_domain(td)
+                    with self._state_lock:
+                        self._last_errors[td] = (
+                            f"Missing pinned trust anchor for {td!r} in lct-trust-anchors"
+                        )
+                    evicted_any = True
         return changed or evicted_any
 
     def audit_ssl_context(self) -> Optional[ssl.SSLContext]:

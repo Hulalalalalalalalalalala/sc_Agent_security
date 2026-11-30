@@ -407,6 +407,30 @@ class AgentCard:
         )
 
     @classmethod
+    def from_persisted_dict(
+        cls,
+        raw: Mapping[str, Any],
+        trust_resolver: Optional[TrustBundleResolver] = None,
+        now: Optional[float] = None,
+        allowed_locator_cidrs: Optional[Iterable[str] | str] = None,
+    ) -> "AgentCard":
+        """Reload a previously verified AgentCard from durable storage.
+
+        Always validates all structural fields, non-expiry (`expires_at > now`), `jkt`,
+        and the workload's `a2a-agent-card+jwt` JWS signature over `core_claims()`.
+        Additionally verifies `workload_svid` against `trust_resolver` whenever the
+        card's trust domain bundle is already loaded in `trust_resolver`.
+        """
+        return cls._parse_and_verify_internal(
+            raw=raw,
+            trust_resolver=trust_resolver,
+            now=now,
+            allowed_locator_cidrs=allowed_locator_cidrs,
+            require_svid_bundle=False,
+            strict_non_expired=True,
+        )
+
+    @classmethod
     def from_dict_and_verify(
         cls,
         raw: Mapping[str, Any],
@@ -415,6 +439,25 @@ class AgentCard:
         allowed_locator_cidrs: Optional[Iterable[str] | str] = None,
     ) -> "AgentCard":
         """Parse and cryptographically verify an A2A v1.0 AgentCard against the Trust Bundle."""
+        return cls._parse_and_verify_internal(
+            raw=raw,
+            trust_resolver=trust_resolver,
+            now=now,
+            allowed_locator_cidrs=allowed_locator_cidrs,
+            require_svid_bundle=True,
+            strict_non_expired=False,
+        )
+
+    @classmethod
+    def _parse_and_verify_internal(
+        cls,
+        raw: Mapping[str, Any],
+        trust_resolver: Optional[TrustBundleResolver],
+        now: Optional[float] = None,
+        allowed_locator_cidrs: Optional[Iterable[str] | str] = None,
+        require_svid_bundle: bool = True,
+        strict_non_expired: bool = False,
+    ) -> "AgentCard":
         if not isinstance(raw, Mapping):
             raise AgentCardError("AgentCard payload must be a JSON object")
 
@@ -474,15 +517,20 @@ class AgentCard:
             raise AgentCardError("AgentCard jws_signature conflicts with signatures[0].jws")
 
         # 1. Verify CA-signed Workload SVID binds spiffe_id <-> computed_jkt
-        try:
-            trust_resolver.verify_workload_svid(
-                workload_svid,
-                expected_spiffe_id=spiffe.uri,
-                expected_jkt=computed_jkt,
-                now=now,
-            )
-        except IdentityError as exc:
-            raise AgentCardError(f"AgentCard SVID verification failed: {exc}") from exc
+        if require_svid_bundle or (
+            trust_resolver is not None and trust_resolver.has_domain(spiffe.trust_domain)
+        ):
+            if trust_resolver is None:
+                raise AgentCardError("AgentCard SVID verification requires trust_resolver")
+            try:
+                trust_resolver.verify_workload_svid(
+                    workload_svid,
+                    expected_spiffe_id=spiffe.uri,
+                    expected_jkt=computed_jkt,
+                    now=now,
+                )
+            except IdentityError as exc:
+                raise AgentCardError(f"AgentCard SVID verification failed: {exc}") from exc
 
         # 2. Reconstruct card structure (including signed locators when present)
         try:
@@ -574,7 +622,10 @@ class AgentCard:
         ts = require_finite_timestamp(time.time() if now is None else now, "now")
         if issued_at > ts + 5.0:
             raise AgentCardError("AgentCard issued_at is in the future")
-        if expires_at <= ts - 5.0:
+        if strict_non_expired:
+            if expires_at <= ts:
+                raise AgentCardError("AgentCard has expired")
+        elif expires_at <= ts - 5.0:
             raise AgentCardError("AgentCard has expired")
 
         card = cls(

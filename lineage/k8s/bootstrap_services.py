@@ -593,6 +593,97 @@ def _build_env_node_locator_watcher(
     )
 
 
+def build_directory_client_from_env(
+    dir_url: str,
+    resolver: TrustBundleResolver,
+    *,
+    desc_store: Optional[Any] = None,
+    mtls_bundle: Optional[Any] = None,
+) -> AgentDirectoryClient:
+    """Construct `AgentDirectoryClient` for `federated`, `centralized`, or standalone `platform` mode."""
+    raw_mode = os.environ.get("REGISTRY_MODE", "federated").strip().lower() or "federated"
+    if raw_mode == "standalone":
+        raw_mode = "platform"
+    plat_url = os.environ.get("DISCOVERY_PLATFORM_URL", "").strip().rstrip("/")
+    plat_spiffe = os.environ.get("DISCOVERY_PLATFORM_SPIFFE_ID", "").strip()
+    plat_domain = os.environ.get("DISCOVERY_PLATFORM_TRUST_DOMAIN", "").strip().lower()
+
+    if raw_mode == "centralized" and (
+        plat_url or (plat_domain and plat_domain != "org-alpha.io")
+    ):
+        eff_mode = "platform"
+    else:
+        eff_mode = raw_mode
+
+    if eff_mode == "platform":
+        eff_domain = plat_domain or "org-platform.io"
+        eff_spiffe = (
+            plat_spiffe
+            or f"spiffe://{eff_domain}/ns/lineage-platform/sa/discovery-platform"
+        )
+
+        def _platform_locators() -> List[Any]:
+            if desc_store is None:
+                return []
+            d_obj = desc_store.get_descriptor(eff_domain)
+            if d_obj is None:
+                return []
+            locs = list(d_obj.locators.get("discovery_platform", ()))
+            if not locs:
+                locs = list(d_obj.locators.get("yellow_pages", ()))
+            if not locs:
+                locs = list(d_obj.locators.get("directory_federation", ()))
+            return locs
+
+        static_targets = [(plat_url, eff_spiffe)] if plat_url else None
+        clean_dir = (dir_url or "").strip().rstrip("/")
+        if clean_dir.startswith("https://") and not static_targets:
+            return AgentDirectoryClient(
+                clean_dir,
+                resolver,
+                expected_spiffe_id=eff_spiffe,
+                locator_provider=_platform_locators,
+                mtls_bundle=mtls_bundle,
+            )
+        return AgentDirectoryClient(
+            clean_dir if clean_dir.startswith("http://") else "",
+            resolver,
+            locator_provider=_platform_locators,
+            mtls_bundle=mtls_bundle,
+            platform_targets=static_targets,
+        )
+
+    yp_domain_sc = (
+        os.environ.get("YELLOW_PAGES_DOMAIN", "org-alpha.io").strip().lower() or "org-alpha.io"
+    )
+
+    def _yellow_pages_locators() -> List[Any]:
+        if desc_store is None:
+            return []
+        yp_desc = desc_store.get_descriptor(yp_domain_sc)
+        if yp_desc is None:
+            return []
+        locs = list(yp_desc.locators.get("yellow_pages", ()))
+        if not locs:
+            locs = list(yp_desc.locators.get("directory_federation", ()))
+        return locs
+
+    return AgentDirectoryClient(
+        dir_url,
+        resolver,
+        locator_provider=(
+            _yellow_pages_locators
+            if (not dir_url and eff_mode == "centralized")
+            else None
+        ),
+        mtls_bundle=(
+            mtls_bundle
+            if (not dir_url and eff_mode == "centralized")
+            else None
+        ),
+    )
+
+
 class MinimalAuditTLSCAService:
     """Minimal X.509-only CA (`org-audit.io`) issuing leaf TLS certs to `audit-collector`.
 
@@ -1211,7 +1302,7 @@ def main() -> None:
             federation_trust_resolver=(
                 ca_audit_syncer.trust_resolver if ca_audit_syncer is not None else None
             ),
-            authorized_auditors=auth_auditors or None,
+            authorized_auditors=auth_auditors,
             consent_issuer_policy=os.environ.get("CONSENT_ISSUER_POLICY", "").strip() or None,
             audit_port=ca_audit_port,
             mtls_trust_store=(
@@ -1246,6 +1337,18 @@ def main() -> None:
                 transport="mtls-tcp",
                 spiffe_id=f"spiffe://{trust_domain}/ns/sys/sa/directory",
             )
+            plat_spiffe_ca = (
+                os.environ.get(
+                    "DISCOVERY_PLATFORM_SPIFFE_ID",
+                    f"spiffe://{trust_domain}/ns/{allowed_ns}/sa/discovery-platform",
+                ).strip()
+                or f"spiffe://{trust_domain}/ns/{allowed_ns}/sa/discovery-platform"
+            )
+            plat_locs = snap.build_service_locators(
+                "discovery_platform",
+                transport="mtls-tcp",
+                spiffe_id=plat_spiffe_ca,
+            )
             rev_locs = snap.build_service_locators(
                 "revocation_federation",
                 transport="mtls-tcp",
@@ -1267,9 +1370,19 @@ def main() -> None:
                 loc_map["ca_bundle"] = ca_locs
             if ca_audit_locs:
                 loc_map["ca_audit"] = ca_audit_locs
-            if dir_locs and (registry_mode_ca != "centralized" or trust_domain == yp_dom_ca):
+            if plat_locs:
+                loc_map["discovery_platform"] = plat_locs
+                loc_map["yellow_pages"] = plat_locs
+            elif dir_locs and registry_mode_ca != "platform" and (
+                registry_mode_ca != "centralized" or trust_domain == yp_dom_ca
+            ):
                 loc_map["directory_federation"] = dir_locs
-            if registry_mode_ca == "centralized" and trust_domain == yp_dom_ca and (yp_locs or dir_locs):
+            if (
+                not plat_locs
+                and registry_mode_ca == "centralized"
+                and trust_domain == yp_dom_ca
+                and (yp_locs or dir_locs)
+            ):
                 loc_map["yellow_pages"] = yp_locs or dir_locs
             if rev_locs:
                 loc_map["revocation_federation"] = rev_locs
@@ -1542,7 +1655,9 @@ def main() -> None:
                 mtls_bundle.cleanup()
         return
 
-    if role == "domain-directory":
+    if role in ("domain-directory", "discovery-platform"):
+        import shutil as _shutil
+
         from lineage.federation import bootstrap_autonomous_workload, parse_domain_url_map
 
         local_ca_url = os.environ["LOCAL_CA_URL"]
@@ -1552,6 +1667,20 @@ def main() -> None:
         use_id_addr = identity_addressing or not peer_ca_map
         dir_fed_raw = os.environ.get("DIRECTORY_FEDERATION_PORT", "").strip()
         dir_fed_port = int(dir_fed_raw) if dir_fed_raw else None
+        db_path = os.environ.get("LCT_DIRECTORY_DB_PATH", "").strip() or None
+        fallback_desc_f = os.environ.get("LCT_SEED_DESCRIPTORS_FALLBACK_FILE", "").strip()
+        if (
+            persisted_desc_file
+            and not os.path.isfile(persisted_desc_file)
+            and fallback_desc_f
+            and os.path.isfile(fallback_desc_f)
+        ):
+            try:
+                os.makedirs(os.path.dirname(persisted_desc_file), exist_ok=True)
+                _shutil.copyfile(fallback_desc_f, persisted_desc_file)
+            except OSError:
+                pass
+
         seed_store = _build_env_seed_store() if use_id_addr else None
         desc_store = (
             _build_env_descriptor_store(anchor_store, require_pins)
@@ -1570,33 +1699,116 @@ def main() -> None:
             descriptor_store=desc_store,
             persisted_descriptors_file=(persisted_desc_file if use_id_addr else None),
         )
-        _wait_for_http_ok(f"{rev_url}/healthz")
-        rev_replica = RevocationReplicaClient(rev_url, resolver)
-        rev_replica.start_background_sync(wait_ms=800)
-        registry_mode_dir = os.environ.get("REGISTRY_MODE", "federated").strip().lower() or "federated"
+        raw_reg_dir = (
+            os.environ.get(
+                "REGISTRY_MODE",
+                "platform" if role == "discovery-platform" else "federated",
+            )
+            .strip()
+            .lower()
+            or ("platform" if role == "discovery-platform" else "federated")
+        )
+        registry_mode_dir = "platform" if raw_reg_dir == "standalone" else raw_reg_dir
+        is_platform_svc = (role == "discovery-platform") or (registry_mode_dir == "platform")
+
+        rev_replica_dir: Optional[RevocationReplicaClient] = None
+        explicit_rev_env = os.environ.get("REVOCATION_URL", "").strip()
+        if not is_platform_svc or explicit_rev_env:
+            eff_rev_u = explicit_rev_env or rev_url
+            _wait_for_http_ok(f"{eff_rev_u}/healthz")
+            rev_replica_dir = RevocationReplicaClient(eff_rev_u, resolver)
+            rev_replica_dir.start_background_sync(wait_ms=800)
+
+        if is_platform_svc:
+            from pathlib import Path as _Path
+
+            from lineage.registry.platform_server import (
+                load_persisted_peer_bundles,
+                persist_verified_peer_bundles,
+            )
+
+            bundles_p = (
+                _Path(db_path).parent / "trusted_peer_bundles.json"
+                if db_path
+                else None
+            )
+            if bundles_p is not None and mtls_bundle is not None:
+                load_persisted_peer_bundles(
+                    bundles_p,
+                    anchor_store=anchor_store,
+                    require_pins=require_pins,
+                    resolver=resolver,
+                    x509_store=mtls_bundle.trust_store,
+                    exclude_domain=identity.trust_domain,
+                    syncer=syncer,
+                )
+            syncer.sync_all(require_all=False)
+            if bundles_p is not None and mtls_bundle is not None:
+                persist_verified_peer_bundles(
+                    bundles_p,
+                    resolver,
+                    mtls_bundle.trust_store,
+                    exclude_domain=identity.trust_domain,
+                )
+
+        svc_box: List[AgentDirectoryService] = []
+
+        def _platform_dir_readiness() -> Tuple[bool, Dict[str, Any]]:
+            syncer.reconcile_anchor_evictions()
+            if db_path and mtls_bundle is not None:
+                try:
+                    from pathlib import Path as _Path2
+                    from lineage.registry.platform_server import persist_verified_peer_bundles as _pvb
+
+                    _pvb(
+                        _Path2(db_path).parent / "trusted_peer_bundles.json",
+                        resolver,
+                        mtls_bundle.trust_store,
+                        exclude_domain=identity.trust_domain,
+                    )
+                except Exception:
+                    pass
+            db_ok = svc_box[0].is_storage_healthy() if svc_box else True
+            cards_n = svc_box[0].card_count() if svc_box else 0
+            return (
+                db_ok,
+                {
+                    "mode": "discovery_platform",
+                    "trust_domain": identity.trust_domain,
+                    "spiffe_id": identity.spiffe_id,
+                    "storage_healthy": db_ok,
+                    "storage_path": db_path,
+                    "active_cards": cards_n,
+                    "trusted_domains": resolver.trusted_domains(),
+                },
+            )
+
         svc = AgentDirectoryService(
             resolver,
-            revocation_replica=rev_replica,
+            revocation_replica=rev_replica_dir,
             local_trust_domain=identity.trust_domain,
             peer_directory_urls=peer_dir_map,
             host="0.0.0.0",
             port=8091,
             federation_port=dir_fed_port,
             mtls_bundle=mtls_bundle,
-            readiness_check=syncer.is_ready,
+            readiness_check=(_platform_dir_readiness if is_platform_svc else syncer.is_ready),
             descriptor_store=desc_store,
             on_descriptor_learned=syncer.apply_verified_descriptor,
             registry_mode=registry_mode_dir,
+            storage_path=db_path,
         )
+        svc_box.append(svc)
         try:
             svc.start()
             print(
-                f"[domain-directory:{identity.trust_domain}] Listening as {identity.spiffe_id} on :8091 (mTLS fed_port={dir_fed_port}, id_addressing={use_id_addr})",
+                f"[{role}:{identity.trust_domain}] Listening as {identity.spiffe_id} on :8091 (mTLS fed_port={dir_fed_port}, mode={registry_mode_dir}, db={db_path})",
                 flush=True,
             )
             stop_event.wait()
         finally:
-            rev_replica.stop_background_sync()
+            if rev_replica_dir is not None:
+                rev_replica_dir.stop_background_sync()
             syncer.stop_background_refresh()
             svc.stop()
             if mtls_bundle is not None:
@@ -1710,8 +1922,6 @@ def main() -> None:
         rev_replica = RevocationReplicaClient(rev_url, resolver)
         rev_replica.start_background_sync(wait_ms=800)
 
-        registry_mode_sc = os.environ.get("REGISTRY_MODE", "federated").strip().lower() or "federated"
-        yp_domain_sc = os.environ.get("YELLOW_PAGES_DOMAIN", "org-alpha.io").strip().lower() or "org-alpha.io"
         audit_mode_sc = os.environ.get("AUDIT_MODE", "").strip().lower()
         auth_auditors_sc = [
             s.strip()
@@ -1730,30 +1940,11 @@ def main() -> None:
             if s.strip()
         ]
 
-        def _yellow_pages_locators() -> List[Any]:
-            if desc_store is None:
-                return []
-            yp_desc = desc_store.get_descriptor(yp_domain_sc)
-            if yp_desc is None:
-                return []
-            locs = list(yp_desc.locators.get("yellow_pages", ()))
-            if not locs:
-                locs = list(yp_desc.locators.get("directory_federation", ()))
-            return locs
-
-        dir_client = AgentDirectoryClient(
+        dir_client = build_directory_client_from_env(
             dir_url,
             resolver,
-            locator_provider=(
-                _yellow_pages_locators
-                if (not dir_url and registry_mode_sc == "centralized")
-                else None
-            ),
-            mtls_bundle=(
-                mtls_bundle
-                if (not dir_url and registry_mode_sc == "centralized")
-                else None
-            ),
+            desc_store=desc_store,
+            mtls_bundle=mtls_bundle,
         )
         pod_stream_id = f"{identity.spiffe_id}#{socket.gethostname()}"
         audit_collector_cli = (

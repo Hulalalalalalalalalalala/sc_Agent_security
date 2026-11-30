@@ -1,92 +1,92 @@
 {
   "offline_attenuation_es256": {
-    "p50_us": 94.37,
-    "p95_us": 178.54,
-    "p99_us": 274.0,
-    "mean_us": 108.11,
-    "ops_per_sec": 9250.2
+    "p50_us": 67.75,
+    "p95_us": 95.17,
+    "p99_us": 148.04,
+    "mean_us": 71.36,
+    "ops_per_sec": 14013.0
   },
   "wire_token_sizes_bytes": {
     "depth_0": 2973,
-    "depth_1": 8908,
-    "depth_2": 14832,
-    "depth_3": 20821,
-    "depth_5": 32728,
-    "depth_8": 50708,
-    "multiparent_3_branches_depth_2": 49806
+    "depth_1": 8889,
+    "depth_2": 14813,
+    "depth_3": 20800,
+    "depth_5": 32716,
+    "depth_8": 50724,
+    "multiparent_3_branches_depth_2": 49746
   },
   "verifier_modes_and_depths": {
     "LOCAL_FULL_CHAIN_depth_1": {
-      "p50_us": 687.54,
-      "p95_us": 1042.0,
-      "p99_us": 1153.87,
-      "mean_us": 742.01,
-      "ops_per_sec": 1347.7
+      "p50_us": 461.62,
+      "p95_us": 539.92,
+      "p99_us": 686.29,
+      "mean_us": 473.31,
+      "ops_per_sec": 2112.8
     },
     "LOCAL_FULL_CHAIN_depth_3": {
-      "p50_us": 1371.46,
-      "p95_us": 1700.67,
-      "p99_us": 2018.0,
-      "mean_us": 1414.9,
-      "ops_per_sec": 706.8
+      "p50_us": 902.88,
+      "p95_us": 1056.83,
+      "p99_us": 1243.38,
+      "mean_us": 928.95,
+      "ops_per_sec": 1076.5
     },
     "LEAF_ONLY_depth_3": {
-      "p50_us": 436.67,
-      "p95_us": 753.5,
-      "p99_us": 1025.25,
-      "mean_us": 488.39,
-      "ops_per_sec": 2047.5
+      "p50_us": 316.83,
+      "p95_us": 387.29,
+      "p99_us": 470.88,
+      "mean_us": 326.88,
+      "ops_per_sec": 3059.2
     },
     "LOCAL_FULL_CHAIN_depth_5": {
-      "p50_us": 1873.92,
-      "p95_us": 2534.79,
-      "p99_us": 3569.17,
-      "mean_us": 1951.8,
-      "ops_per_sec": 512.3
+      "p50_us": 1339.25,
+      "p95_us": 1507.17,
+      "p99_us": 1606.71,
+      "mean_us": 1364.94,
+      "ops_per_sec": 732.6
     },
     "LOCAL_FULL_CHAIN_depth_8": {
-      "p50_us": 3298.42,
-      "p95_us": 4199.58,
-      "p99_us": 7349.92,
-      "mean_us": 3457.35,
-      "ops_per_sec": 289.2
+      "p50_us": 1997.17,
+      "p95_us": 2169.71,
+      "p99_us": 2385.92,
+      "mean_us": 2023.94,
+      "ops_per_sec": 494.1
     },
     "ADAPTIVE_LOW_RISK_depth_3": {
-      "p50_us": 1409.17,
-      "p95_us": 1943.83,
-      "p99_us": 2292.79,
-      "mean_us": 1478.46,
-      "ops_per_sec": 676.4
+      "p50_us": 912.42,
+      "p95_us": 1083.75,
+      "p99_us": 1402.54,
+      "mean_us": 941.39,
+      "ops_per_sec": 1062.3
     },
     "ADAPTIVE_HIGH_RISK_HTTP_ANCHOR_depth_3": {
-      "p50_us": 5825.79,
-      "p95_us": 8544.83,
-      "p99_us": 13009.71,
-      "mean_us": 6356.16,
-      "ops_per_sec": 157.3
+      "p50_us": 4368.67,
+      "p95_us": 10642.04,
+      "p99_us": 13439.63,
+      "mean_us": 5362.04,
+      "ops_per_sec": 186.5
     },
     "MULTIPARENT_3_BRANCH_DAG_depth_2": {
-      "p50_us": 3002.13,
-      "p95_us": 4139.04,
-      "p99_us": 4623.96,
-      "mean_us": 3149.36,
-      "ops_per_sec": 317.5
+      "p50_us": 2458.25,
+      "p95_us": 3387.42,
+      "p99_us": 4301.33,
+      "mean_us": 2585.65,
+      "ops_per_sec": 386.7
     }
   },
   "prefix_trie_10k_revocations": {
     "cascading_hit": {
-      "p50_us": 1.54,
-      "p95_us": 2.04,
-      "p99_us": 2.58,
-      "mean_us": 1.61,
-      "ops_per_sec": 622332.9
+      "p50_us": 1.25,
+      "p95_us": 1.67,
+      "p99_us": 2.08,
+      "mean_us": 1.32,
+      "ops_per_sec": 755678.7
     },
     "unrevoked_miss": {
-      "p50_us": 1.04,
-      "p95_us": 1.29,
-      "p99_us": 1.38,
-      "mean_us": 1.09,
-      "ops_per_sec": 920122.2
+      "p50_us": 0.87,
+      "p95_us": 0.92,
+      "p99_us": 1.0,
+      "mean_us": 0.94,
+      "ops_per_sec": 1066270.6
     }
   }
 }

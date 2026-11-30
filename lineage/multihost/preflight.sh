@@ -48,6 +48,9 @@ WITH_PI_AGENT="false"
 LLM_API_KEY_FILE=""
 TOPOLOGY="travel"
 REGISTRY_MODE="federated"
+DISCOVERY_PLATFORM_URL=""
+DISCOVERY_PLATFORM_SPIFFE_ID=""
+DISCOVERY_PLATFORM_DOMAIN=""
 SKIP_LLM_CHECK="false"
 REQUIRE_PEERS_UP="false"
 
@@ -55,10 +58,13 @@ usage() {
   cat <<'EOF'
 Usage:
   bash lineage/multihost/preflight.sh \
-    --roles alpha|beta|pay|audit|all \
+    --roles alpha|beta|pay|audit|platform|all \
     [--seed <peer_ip:port>]... \
     [--advertise-ip <LAN_IPv4>] \
-    [--topology travel|workspace] [--registry-mode federated|centralized] \
+    [--topology travel|workspace] [--registry-mode federated|centralized|platform] \
+    [--discovery-platform-url https://<host>:<port>] \
+    [--discovery-platform-spiffe-id spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform] \
+    [--discovery-platform-domain org-platform.io] \
     [--with-pi-agent] [--pi-llm-model qwen2.5:3b] [--llm-api-key-file <path>] \
     [--base-port <30000..32700>] [--port-override <slot=port>]... \
     [--llm-url http://host.docker.internal:11434/v1] [--llm-model qwen2.5:3b] \
@@ -80,6 +86,9 @@ while [[ $# -gt 0 ]]; do
     --llm-api-key-file) LLM_API_KEY_FILE="${2:-}"; shift 2 ;;
     --topology) TOPOLOGY="${2:-}"; shift 2 ;;
     --registry-mode) REGISTRY_MODE="${2:-}"; shift 2 ;;
+    --discovery-platform-url) DISCOVERY_PLATFORM_URL="${2:-}"; shift 2 ;;
+    --discovery-platform-spiffe-id) DISCOVERY_PLATFORM_SPIFFE_ID="${2:-}"; shift 2 ;;
+    --discovery-platform-domain) DISCOVERY_PLATFORM_DOMAIN="${2:-}"; shift 2 ;;
     --skip-llm-check) SKIP_LLM_CHECK="true"; shift ;;
     --require-peers-up) REQUIRE_PEERS_UP="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -106,6 +115,15 @@ DETECTED_SUMMARY="$("${PY_BIN}" -c "import json,sys; d=json.loads(sys.argv[1])['
 
 # 2. Dynamic local NodePort allocation & conflict check
 ALLOC_ARGS=(allocate-ports --roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" --check-host-free)
+if [[ -n "${DISCOVERY_PLATFORM_URL}" ]]; then
+  ALLOC_ARGS+=(--discovery-platform-url "${DISCOVERY_PLATFORM_URL}")
+fi
+if [[ -n "${DISCOVERY_PLATFORM_SPIFFE_ID}" ]]; then
+  ALLOC_ARGS+=(--discovery-platform-spiffe-id "${DISCOVERY_PLATFORM_SPIFFE_ID}")
+fi
+if [[ -n "${DISCOVERY_PLATFORM_DOMAIN}" ]]; then
+  ALLOC_ARGS+=(--discovery-platform-domain "${DISCOVERY_PLATFORM_DOMAIN}")
+fi
 if [[ "${WITH_PI_AGENT}" == "true" ]]; then
   ALLOC_ARGS+=(--with-pi-agent)
 fi

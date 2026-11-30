@@ -128,7 +128,38 @@ bash lineage/scripts/multihost.sh pi-demo --output-dir ./pi-case-study-results
 
 ---
 
-## 6. Safe GitHub Packaging & Push (`push_to_github.sh`)
+## 6. Standalone Lightweight Cross-Domain Discovery Platform (`platform` / `org-platform.io`, Milestone 14)
+
+Decouples cross-domain agent discovery completely out of `alpha` (`ZERO` `alpha-directory`) into a neutral, persistent **`org-platform.io`** Discovery Platform (`spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform`) backed by SQLite WAL (`cards.sqlite3`), strict mTLS 1.3 `peer_spiffe_id == card.spiffe_id` anti-overwrite enforcement, monotonic `version` anti-rollback, and strict expiry filtering.
+
+**Recommended Lightweight Footprint** (laptop-friendly multi-machine deployment):
+- **`deploy-platform.sh --runtime native` (Default)**: runs as **one single Python process** (~45–50 MB RAM, `<1s` startup, **zero Kind cluster required**), persisting `cards.sqlite3` + `ca_state.json` + hot-reloaded `trust_anchors.json` in `~/.cache/lct-platform` (`0700`); optional `--runtime k8s` provisions a minimal `lctmh-platform` Kind cluster (`platform-ca` + `discovery-platform` with PVC `/var/lib/lct-directory`, `uid=1000:2000`, zero Keycloak/revocation/sidecar bloat).
+- Combine with `--sts-engine lightweight` (skips ~700 MB Keycloak JVM when not needed), `--audit-mode decentralized` (`0` central audit cluster), and `qwen2.5:3b` (or cloud LLM via `--llm-url` / `--llm-api-key-file`).
+
+```bash
+# 1. Dedicated 4th Machine (or co-hosted on any laptop alongside existing clusters):
+bash lineage/multihost/deploy-platform.sh --runtime native
+#    (Optional K8s PVC mode: bash lineage/multihost/deploy-platform.sh --runtime k8s)
+
+# 2. Deploy alpha, beta, pay as 100% equal clients (ZERO alpha-directory in alpha!):
+bash lineage/scripts/multihost.sh deploy --roles alpha --topology workspace \
+  --registry-mode platform --discovery-platform-url https://<PLAT_IP>:30501 --seed <PLAT_IP>:30500
+bash lineage/scripts/multihost.sh deploy --roles beta --topology workspace \
+  --registry-mode platform --discovery-platform-url https://<PLAT_IP>:30501 --seed <PLAT_IP>:30500
+bash lineage/scripts/multihost.sh deploy --roles pay --topology workspace \
+  --registry-mode platform --discovery-platform-url https://<PLAT_IP>:30501 --seed <PLAT_IP>:30500
+
+# 3. Onboarding a new autonomous domain (e.g., org-gamma.io):
+#    - Platform Admin pins ONLY org-gamma.io's public root anchor + CA seed (holds 0 business keys):
+bash lineage/scripts/multihost.sh trust add org-gamma.io sha256:<GAMMA_SPKI>:<GAMMA_JWKS> --roles platform
+bash lineage/scripts/multihost.sh seeds add <GAMMA_IP>:<GAMMA_CA_PORT> --roles platform
+#    - New Domain Admin deploys own CA with --registry-mode platform --discovery-platform-url https://<PLAT_IP>:30501
+#      and pins org-platform.io + peer business domain anchors; A2A & LCT traffic flows directly peer-to-peer over mTLS 1.3!
+```
+
+---
+
+## 7. Safe GitHub Packaging & Push (`push_to_github.sh`)
 
 ```bash
 # Pre-flight verification (0 files > 50 MB, 0 private keys/tokens, .tools/ & src/ excluded)

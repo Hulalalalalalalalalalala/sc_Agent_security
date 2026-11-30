@@ -1,6 +1,6 @@
 {
   "benchmark": "platform_v2_distributed_peer_scale_and_decentralized_audit",
-  "generated_at": 1796038820.2203772,
+  "generated_at": 1796051791.73714,
   "tiers": [
     {
       "peer_nodes": 4,
@@ -11,30 +11,30 @@
         "oauth_centralized": {
           "iterations": 2,
           "logical_hops_per_workflow": 5,
-          "e2e_p50_ms": 89.6,
-          "e2e_p95_ms": 91.4,
-          "e2e_p99_ms": 91.56,
-          "per_hop_p50_ms": 17.92,
+          "e2e_p50_ms": 95.53,
+          "e2e_p95_ms": 102.01,
+          "e2e_p99_ms": 102.58,
+          "per_hop_p50_ms": 19.11,
           "online_sts_rpcs_per_workflow": 5,
-          "avg_sts_rtt_ms": 18.48
+          "avg_sts_rtt_ms": 18.42
         },
         "oauth_federated": {
           "iterations": 2,
           "logical_hops_per_workflow": 5,
-          "e2e_p50_ms": 105.64,
-          "e2e_p95_ms": 118.66,
-          "e2e_p99_ms": 119.82,
-          "per_hop_p50_ms": 21.13,
+          "e2e_p50_ms": 112.75,
+          "e2e_p95_ms": 127.55,
+          "e2e_p99_ms": 128.86,
+          "per_hop_p50_ms": 22.55,
           "online_sts_rpcs_per_workflow": 5,
-          "avg_sts_rtt_ms": 29.5
+          "avg_sts_rtt_ms": 32.77
         },
         "lct": {
           "iterations": 2,
           "logical_hops_per_workflow": 5,
-          "e2e_p50_ms": 106.58,
-          "e2e_p95_ms": 110.45,
-          "e2e_p99_ms": 110.79,
-          "per_hop_p50_ms": 21.32,
+          "e2e_p50_ms": 107.5,
+          "e2e_p95_ms": 107.74,
+          "e2e_p99_ms": 107.76,
+          "per_hop_p50_ms": 21.5,
           "online_sts_rpcs_per_workflow": 0,
           "avg_sts_rtt_ms": 0.0
         }
@@ -42,15 +42,15 @@
       "cascading_revocation": {
         "converged_peers": 4,
         "total_peers": 4,
-        "convergence_ms": 92.09
+        "convergence_ms": 101.27
       },
       "decentralized_audit": {
-        "task_id": "task-scale-n4-lct-1-77f953",
+        "task_id": "task-scale-n4-lct-1-a3f7e3",
         "nodes_queried": 7,
         "total_mesh_nodes": 8,
         "non_participating_peers_skipped": 1,
         "total_signed_entries": 14,
-        "pull_and_reconstruct_ms": 38.95,
+        "pull_and_reconstruct_ms": 42.16,
         "reconstructed_complete": true,
         "reconstruction_accuracy_pct": 100.0,
         "anomalies_count": 0
@@ -65,30 +65,30 @@
         "oauth_centralized": {
           "iterations": 2,
           "logical_hops_per_workflow": 15,
-          "e2e_p50_ms": 195.6,
-          "e2e_p95_ms": 197.4,
-          "e2e_p99_ms": 197.56,
-          "per_hop_p50_ms": 13.04,
+          "e2e_p50_ms": 191.18,
+          "e2e_p95_ms": 199.84,
+          "e2e_p99_ms": 200.61,
+          "per_hop_p50_ms": 12.75,
           "online_sts_rpcs_per_workflow": 18,
-          "avg_sts_rtt_ms": 127.1
+          "avg_sts_rtt_ms": 124.33
         },
         "oauth_federated": {
           "iterations": 2,
           "logical_hops_per_workflow": 15,
-          "e2e_p50_ms": 228.23,
-          "e2e_p95_ms": 235.49,
-          "e2e_p99_ms": 236.14,
-          "per_hop_p50_ms": 15.22,
+          "e2e_p50_ms": 175.49,
+          "e2e_p95_ms": 186.23,
+          "e2e_p99_ms": 187.19,
+          "per_hop_p50_ms": 11.7,
           "online_sts_rpcs_per_workflow": 18,
-          "avg_sts_rtt_ms": 194.12
+          "avg_sts_rtt_ms": 121.02
         },
         "lct": {
           "iterations": 2,
           "logical_hops_per_workflow": 15,
-          "e2e_p50_ms": 264.21,
-          "e2e_p95_ms": 279.06,
-          "e2e_p99_ms": 280.38,
-          "per_hop_p50_ms": 17.61,
+          "e2e_p50_ms": 213.77,
+          "e2e_p95_ms": 226.02,
+          "e2e_p99_ms": 227.1,
+          "per_hop_p50_ms": 14.25,
           "online_sts_rpcs_per_workflow": 0,
           "avg_sts_rtt_ms": 0.0
         }
@@ -96,15 +96,15 @@
       "cascading_revocation": {
         "converged_peers": 24,
         "total_peers": 24,
-        "convergence_ms": 509.39
+        "convergence_ms": 396.48
       },
       "decentralized_audit": {
-        "task_id": "task-scale-n24-lct-1-c4230f",
+        "task_id": "task-scale-n24-lct-1-6b3833",
         "nodes_queried": 14,
         "total_mesh_nodes": 28,
         "non_participating_peers_skipped": 14,
         "total_signed_entries": 43,
-        "pull_and_reconstruct_ms": 129.82,
+        "pull_and_reconstruct_ms": 95.06,
         "reconstructed_complete": true,
         "reconstruction_accuracy_pct": 100.0,
         "anomalies_count": 0

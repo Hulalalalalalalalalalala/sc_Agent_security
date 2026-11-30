@@ -206,7 +206,7 @@ class LocalAuditStore:
         self.max_entries = int(max_entries)
         self.max_streams = int(max_streams)
         self._authorized_auditors: FrozenSet[str] = frozenset(
-            str(s) for s in authorized_auditors if str(s).strip()
+            str(s) for s in (authorized_auditors or ()) if str(s).strip()
         )
         self._allow_task_participant_query = bool(allow_task_participant_query)
         self._lock = threading.Lock()
@@ -472,7 +472,7 @@ class AuditStreamEmitter:
         best_effort_remote: bool = False,
         max_pending_remote: int = 4096,
         local_store: Optional[LocalAuditStore] = None,
-        authorized_auditors: Iterable[str] = (),
+        authorized_auditors: Optional[Iterable[str]] = (),
     ) -> None:
         self._signer = signer
         self._collector = collector_client
@@ -480,7 +480,7 @@ class AuditStreamEmitter:
         self.local_store: LocalAuditStore = (
             local_store
             if local_store is not None
-            else LocalAuditStore(authorized_auditors=authorized_auditors)
+            else LocalAuditStore(authorized_auditors=authorized_auditors or ())
         )
         if isinstance(signer, TrustDomainCA):
             self.node_spiffe_id = signer.root_authority_spiffe_id

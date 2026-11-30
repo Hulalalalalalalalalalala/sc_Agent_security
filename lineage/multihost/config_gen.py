@@ -68,7 +68,11 @@ FORBIDDEN_HOST_PORTS: Tuple[int, ...] = (
 )
 NODEPORT_MIN = 30000
 NODEPORT_MAX = 32767
-ROLE_ORDER: Tuple[str, ...] = ("alpha", "beta", "pay", "audit")
+ROLE_ORDER: Tuple[str, ...] = ("alpha", "beta", "pay", "audit", "platform")
+DEFAULT_DISCOVERY_PLATFORM_DOMAIN = "org-platform.io"
+DEFAULT_DISCOVERY_PLATFORM_SPIFFE_ID = (
+    "spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform"
+)
 
 
 @dataclass(frozen=True)
@@ -160,6 +164,21 @@ ROLE_SPECS: Dict[str, RoleSpec] = {
         ),
         default_base_port=30800,
     ),
+    "platform": RoleSpec(
+        role="platform",
+        cluster_name="lctmh-platform",
+        kube_context="kind-lctmh-platform",
+        namespace="lineage-platform",
+        trust_domain="org-platform.io",
+        ca_short_prefix="platform",
+        pod_cidr="10.245.0.0/16",
+        service_cidr="10.101.0.0/16",
+        slot_names=(
+            "ca_federation",
+            "discovery_platform",
+        ),
+        default_base_port=30500,
+    ),
 }
 
 WORKSPACE_ROLE_SLOTS: Dict[str, Tuple[str, ...]] = {
@@ -197,7 +216,78 @@ WORKSPACE_ROLE_SLOTS: Dict[str, Tuple[str, ...]] = {
         "ca_federation",
         "audit_collector",
     ),
+    "platform": (
+        "ca_federation",
+        "discovery_platform",
+    ),
 }
+
+
+def resolve_registry_config(
+    registry_mode: str = "federated",
+    *,
+    discovery_platform_url: Optional[str] = None,
+    discovery_platform_spiffe_id: Optional[str] = None,
+    discovery_platform_domain: Optional[str] = None,
+    role: Optional[str] = None,
+) -> Tuple[str, str, str, str]:
+    """Normalize registry mode & platform parameters -> `(eff_mode, url, spiffe_id, domain)`."""
+    from urllib.parse import urlsplit
+    from lineage.identity.spiffe import SpiffeId
+
+    raw_mode = (registry_mode or "federated").strip().lower()
+    if raw_mode == "standalone":
+        raw_mode = "platform"
+    if raw_mode not in ("federated", "centralized", "platform"):
+        raise ValueError(
+            f"Unsupported registry_mode {registry_mode!r}; expected 'federated', 'centralized', or 'platform'"
+        )
+    clean_url = (discovery_platform_url or "").strip().rstrip("/")
+    clean_domain = (discovery_platform_domain or "").strip().lower()
+    clean_spiffe = (discovery_platform_spiffe_id or "").strip()
+
+    if role == "platform":
+        eff_mode = "platform"
+    elif raw_mode == "centralized" and (
+        clean_url or (clean_domain and clean_domain != "org-alpha.io")
+    ):
+        eff_mode = "platform"
+    else:
+        eff_mode = raw_mode
+
+    if eff_mode != "platform":
+        return eff_mode, "", "", ""
+
+    eff_domain = clean_domain or DEFAULT_DISCOVERY_PLATFORM_DOMAIN
+    SpiffeId.parse(f"spiffe://{eff_domain}/authority/ca")
+    eff_spiffe = (
+        clean_spiffe
+        or (
+            DEFAULT_DISCOVERY_PLATFORM_SPIFFE_ID
+            if eff_domain == DEFAULT_DISCOVERY_PLATFORM_DOMAIN
+            else f"spiffe://{eff_domain}/ns/lineage-platform/sa/discovery-platform"
+        )
+    )
+    parsed_sp = SpiffeId.parse(eff_spiffe)
+    if parsed_sp.trust_domain != eff_domain:
+        raise ValueError(
+            f"discovery_platform_spiffe_id {eff_spiffe!r} mismatches discovery_platform_domain {eff_domain!r}"
+        )
+    if clean_url:
+        sp_u = urlsplit(clean_url)
+        if (
+            sp_u.scheme != "https"
+            or not sp_u.netloc
+            or not sp_u.hostname
+            or sp_u.path not in ("", "/")
+            or sp_u.query
+            or sp_u.fragment
+        ):
+            raise ValueError(
+                f"Invalid discovery_platform_url {discovery_platform_url!r}: expected clean 'https://<host>:<port>'"
+            )
+        clean_url = f"https://{sp_u.netloc}"
+    return eff_mode, clean_url, parsed_sp.uri, eff_domain
 
 
 def get_role_slot_names(
@@ -205,11 +295,20 @@ def get_role_slot_names(
     topology: str = "travel",
     with_pi_agent: bool = False,
     registry_mode: str = "federated",
+    discovery_platform_url: Optional[str] = None,
+    discovery_platform_domain: Optional[str] = None,
 ) -> Tuple[str, ...]:
     if role not in ROLE_SPECS:
         raise ValueError(f"Unknown role: {role!r}")
     norm_top = (topology or "travel").strip().lower()
-    norm_reg = (registry_mode or "federated").strip().lower()
+    eff_reg, _, _, _ = resolve_registry_config(
+        registry_mode,
+        discovery_platform_url=discovery_platform_url,
+        discovery_platform_domain=discovery_platform_domain,
+        role=role,
+    )
+    if role == "platform":
+        return ROLE_SPECS["platform"].slot_names
     if norm_top == "workspace":
         base_slots = WORKSPACE_ROLE_SLOTS[role]
         if role == "alpha" and with_pi_agent:
@@ -218,7 +317,9 @@ def get_role_slot_names(
         base_slots = ROLE_SPECS[role].slot_names
     else:
         raise ValueError(f"Unsupported topology {topology!r}; expected 'travel' or 'workspace'")
-    if norm_reg == "centralized" and role in ("beta", "pay"):
+    if eff_reg == "platform" and role in ("alpha", "beta", "pay"):
+        return tuple(s for s in base_slots if s != "directory_federation")
+    if eff_reg == "centralized" and role in ("beta", "pay"):
         return tuple(s for s in base_slots if s != "directory_federation")
     return base_slots
 
@@ -228,6 +329,7 @@ _CROSS_DOMAIN_SUFFIXES = (
     ".org-beta.io",
     ".org-payment.io",
     ".org-audit.io",
+    ".org-platform.io",
 )
 
 
@@ -383,6 +485,8 @@ def allocate_role_ports(
     topology: str = "travel",
     with_pi_agent: bool = False,
     registry_mode: str = "federated",
+    discovery_platform_url: Optional[str] = None,
+    discovery_platform_domain: Optional[str] = None,
 ) -> Dict[str, int]:
     """Allocate per-machine local NodePorts for `role` without any global port convention.
 
@@ -394,7 +498,12 @@ def allocate_role_ports(
         raise ValueError(f"Unknown role: {role!r}")
     spec = ROLE_SPECS[role]
     slots = get_role_slot_names(
-        role, topology=topology, with_pi_agent=with_pi_agent, registry_mode=registry_mode
+        role,
+        topology=topology,
+        with_pi_agent=with_pi_agent,
+        registry_mode=registry_mode,
+        discovery_platform_url=discovery_platform_url,
+        discovery_platform_domain=discovery_platform_domain,
     )
     start_port = int(spec.default_base_port if base_port is None else base_port)
     if start_port < NODEPORT_MIN or start_port > NODEPORT_MAX:
@@ -450,6 +559,8 @@ def read_cluster_role_ports(
     topology: Optional[str] = None,
     with_pi_agent: bool = False,
     registry_mode: str = "federated",
+    discovery_platform_url: Optional[str] = None,
+    discovery_platform_domain: Optional[str] = None,
 ) -> Optional[Dict[str, int]]:
     """Read persisted local NodePort map from `Namespace/lineage-<role>` if cluster exists."""
     if role not in ROLE_SPECS:
@@ -487,6 +598,8 @@ def read_cluster_role_ports(
                         topology=topology,
                         with_pi_agent=with_pi_agent,
                         registry_mode=registry_mode,
+                        discovery_platform_url=discovery_platform_url,
+                        discovery_platform_domain=discovery_platform_domain,
                     )
                     if not all(s in parsed for s in expected_slots):
                         return None
@@ -533,6 +646,8 @@ def render_kind_cluster_config(
     topology: str = "travel",
     with_pi_agent: bool = False,
     registry_mode: str = "federated",
+    discovery_platform_url: Optional[str] = None,
+    discovery_platform_domain: Optional[str] = None,
 ) -> str:
     """Generate Kind `v1alpha4` YAML with local `extraPortMappings` and disjoint CIDRs."""
     if role not in ROLE_SPECS:
@@ -542,7 +657,12 @@ def render_kind_cluster_config(
         dict(role_ports)
         if role_ports is not None
         else allocate_role_ports(
-            role, topology=topology, with_pi_agent=with_pi_agent, registry_mode=registry_mode
+            role,
+            topology=topology,
+            with_pi_agent=with_pi_agent,
+            registry_mode=registry_mode,
+            discovery_platform_url=discovery_platform_url,
+            discovery_platform_domain=discovery_platform_domain,
         )
     )
     port_mappings = []
@@ -552,7 +672,12 @@ def render_kind_cluster_config(
         if role_ports is not None
         else list(
             get_role_slot_names(
-                role, topology=topology, with_pi_agent=with_pi_agent, registry_mode=registry_mode
+                role,
+                topology=topology,
+                with_pi_agent=with_pi_agent,
+                registry_mode=registry_mode,
+                discovery_platform_url=discovery_platform_url,
+                discovery_platform_domain=discovery_platform_domain,
             )
         )
     )
@@ -846,6 +971,9 @@ def _agent_or_tool_deployment_docs(
     allowed_co_auth_tools: Optional[str] = None,
     allowed_scanner_spiffe_ids: Optional[str] = None,
     registry_mode: str = "federated",
+    discovery_platform_url: Optional[str] = None,
+    discovery_platform_spiffe_id: Optional[str] = None,
+    discovery_platform_domain: Optional[str] = None,
     audit_mode: Optional[str] = None,
     authorized_auditors: Optional[str] = None,
     app_image: Optional[str] = None,
@@ -916,6 +1044,28 @@ def _agent_or_tool_deployment_docs(
         sidecar_env.append({"name": "LCT_ENABLE_FAULT_INJECTION", "value": "true"})
     if registry_mode and registry_mode != "federated":
         sidecar_env.append({"name": "REGISTRY_MODE", "value": registry_mode})
+    if registry_mode == "platform":
+        if discovery_platform_domain:
+            sidecar_env.append(
+                {
+                    "name": "DISCOVERY_PLATFORM_TRUST_DOMAIN",
+                    "value": discovery_platform_domain,
+                }
+            )
+        if discovery_platform_spiffe_id:
+            sidecar_env.append(
+                {
+                    "name": "DISCOVERY_PLATFORM_SPIFFE_ID",
+                    "value": discovery_platform_spiffe_id,
+                }
+            )
+        if discovery_platform_url:
+            sidecar_env.append(
+                {
+                    "name": "DISCOVERY_PLATFORM_URL",
+                    "value": discovery_platform_url,
+                }
+            )
     if audit_mode:
         sidecar_env.append({"name": "AUDIT_MODE", "value": audit_mode})
     if authorized_auditors:
@@ -1871,6 +2021,9 @@ def render_role_k8s_manifests(
     delegation_mode: str = "lct",
     topology: str = "travel",
     registry_mode: str = "federated",
+    discovery_platform_url: Optional[str] = None,
+    discovery_platform_spiffe_id: Optional[str] = None,
+    discovery_platform_domain: Optional[str] = None,
     audit_mode: Optional[str] = None,
     with_pi_agent: bool = False,
     pi_agent_image: str = "lineage-pi-agent:m11",
@@ -1883,9 +2036,22 @@ def render_role_k8s_manifests(
     norm_top = (topology or "travel").strip().lower()
     if norm_top not in ("travel", "workspace"):
         raise ValueError(f"Unsupported topology {topology!r}; expected 'travel' or 'workspace'")
-    norm_reg = (registry_mode or "federated").strip().lower()
-    if norm_reg not in ("federated", "centralized"):
-        raise ValueError(f"Unsupported registry_mode {registry_mode!r}; expected 'federated' or 'centralized'")
+    norm_reg, eff_plat_url, eff_plat_spiffe, eff_plat_domain = resolve_registry_config(
+        registry_mode,
+        discovery_platform_url=discovery_platform_url,
+        discovery_platform_spiffe_id=discovery_platform_spiffe_id,
+        discovery_platform_domain=discovery_platform_domain,
+        role=role,
+    )
+    platform_agent_kwargs: Dict[str, Any] = (
+        {
+            "discovery_platform_url": (eff_plat_url or None),
+            "discovery_platform_spiffe_id": eff_plat_spiffe,
+            "discovery_platform_domain": eff_plat_domain,
+        }
+        if norm_reg == "platform"
+        else {}
+    )
     eff_audit_mode = (
         (audit_mode.strip().lower() if audit_mode else None)
         or ("decentralized" if norm_top == "workspace" else None)
@@ -1902,7 +2068,12 @@ def render_role_k8s_manifests(
         dict(role_ports)
         if role_ports is not None
         else allocate_role_ports(
-            role, topology=norm_top, with_pi_agent=with_pi_agent, registry_mode=norm_reg
+            role,
+            topology=norm_top,
+            with_pi_agent=with_pi_agent,
+            registry_mode=norm_reg,
+            discovery_platform_url=(eff_plat_url or None),
+            discovery_platform_domain=(eff_plat_domain or None),
         )
     )
     eff_sts_engine = (sts_engine or "lightweight").strip().lower()
@@ -2238,9 +2409,377 @@ def render_role_k8s_manifests(
         )
         return yaml.safe_dump_all(docs, sort_keys=False)
 
+    if role == "platform":
+        plat_ca_name = "platform-ca"
+        plat_dir_name = "discovery-platform"
+        plat_local_ca = f"http://{plat_ca_name}.{ns}.svc.cluster.local:8090"
+        docs.extend(
+            [
+                # 1. Neutral Platform CA (`org-platform.io` ONLY — zero gateway SAs, zero authority over Alpha/Beta/Pay!)
+                {
+                    "apiVersion": "v1",
+                    "kind": "ServiceAccount",
+                    "metadata": {"name": plat_ca_name, "namespace": ns},
+                },
+                {
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "metadata": {"name": plat_ca_name, "namespace": ns},
+                    "spec": {
+                        "replicas": 1,
+                        "selector": {"matchLabels": {"app": plat_ca_name}},
+                        "template": {
+                            "metadata": {
+                                "labels": {
+                                    "app": plat_ca_name,
+                                    "lct.io/trust-domain": spec.trust_domain,
+                                }
+                            },
+                            "spec": {
+                                "serviceAccountName": plat_ca_name,
+                                "automountServiceAccountToken": False,
+                                "securityContext": {
+                                    "fsGroup": 2000,
+                                    "runAsNonRoot": True,
+                                    "runAsUser": 1000,
+                                    "runAsGroup": 2000,
+                                },
+                                "volumes": [
+                                    {"name": "lct-mtls-ram", "emptyDir": {"medium": "Memory"}},
+                                    {
+                                        "name": "ca-root-keys",
+                                        "secret": {
+                                            "secretName": "platform-ca-keys",
+                                            "defaultMode": 0o440,
+                                        },
+                                    },
+                                    *_identity_addressing_volumes(include_node_locator=True),
+                                    {
+                                        "name": "lct-sa-token",
+                                        "projected": {
+                                            "sources": [
+                                                {
+                                                    "serviceAccountToken": {
+                                                        "path": "k8s-api-token",
+                                                        "expirationSeconds": 600,
+                                                    }
+                                                },
+                                                {
+                                                    "configMap": {
+                                                        "name": "kube-root-ca.crt",
+                                                        "items": [
+                                                            {"key": "ca.crt", "path": "ca.crt"}
+                                                        ],
+                                                    }
+                                                },
+                                            ]
+                                        },
+                                    },
+                                ],
+                                "containers": [
+                                    {
+                                        "name": plat_ca_name,
+                                        "image": image,
+                                        "imagePullPolicy": "Never",
+                                        "args": ["--role", "domain-ca"],
+                                        "env": [
+                                            {"name": "LCT_IDENTITY_ADDRESSING", "value": "true"},
+                                            {
+                                                "name": "LCT_NODE_LOCATOR_FILE",
+                                                "value": "/etc/lct-node-locator/locator.json",
+                                            },
+                                            {"name": "LCT_SEEDS_DIR", "value": "/etc/lct-seeds"},
+                                            {
+                                                "name": "LCT_PERSISTED_DESCRIPTORS_FILE",
+                                                "value": "/etc/lct-descriptors/descriptors.json",
+                                            },
+                                            {"name": "TRUST_DOMAIN", "value": spec.trust_domain},
+                                            {"name": "ALLOWED_K8S_NAMESPACE", "value": ns},
+                                            {"name": "CA_FEDERATION_PORT", "value": "8094"},
+                                            {
+                                                "name": "LCT_MTLS_RAM_DIR",
+                                                "value": "/var/run/lct-mtls-ram",
+                                            },
+                                            {
+                                                "name": "CA_KEY_MATERIAL_DIR",
+                                                "value": "/var/run/lct-ca-keys",
+                                            },
+                                            {
+                                                "name": "LCT_TRUST_ANCHORS_DIR",
+                                                "value": "/etc/lct-anchors",
+                                            },
+                                            {
+                                                "name": "LCT_REQUIRE_PINNED_ANCHORS",
+                                                "value": "true" if require_pinned_anchors else "false",
+                                            },
+                                            {"name": "LCT_WAIT_FOR_PEERS_ON_BOOT", "value": "false"},
+                                            {"name": "REGISTRY_MODE", "value": "platform"},
+                                            {
+                                                "name": "DISCOVERY_PLATFORM_SPIFFE_ID",
+                                                "value": eff_plat_spiffe,
+                                            },
+                                        ],
+                                        "ports": [
+                                            {"containerPort": 8090, "name": "ca-internal"},
+                                            {"containerPort": 8094, "name": "ca-fed-ro"},
+                                        ],
+                                        "volumeMounts": [
+                                            {
+                                                "name": "lct-mtls-ram",
+                                                "mountPath": "/var/run/lct-mtls-ram",
+                                            },
+                                            {
+                                                "name": "ca-root-keys",
+                                                "mountPath": "/var/run/lct-ca-keys",
+                                                "readOnly": True,
+                                            },
+                                            *_identity_addressing_mounts(include_node_locator=True),
+                                            {
+                                                "name": "lct-sa-token",
+                                                "mountPath": "/var/run/lct-sa",
+                                                "readOnly": True,
+                                            },
+                                        ],
+                                        "livenessProbe": {
+                                            "httpGet": {"path": "/healthz", "port": 8090},
+                                            "initialDelaySeconds": 15,
+                                            "periodSeconds": 10,
+                                            "timeoutSeconds": 5,
+                                            "failureThreshold": 6,
+                                        },
+                                        "readinessProbe": {
+                                            "httpGet": {"path": "/healthz", "port": 8090},
+                                            "initialDelaySeconds": 1,
+                                            "periodSeconds": 2,
+                                            "timeoutSeconds": 5,
+                                        },
+                                    }
+                                ],
+                            },
+                        },
+                    },
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": plat_ca_name, "namespace": ns},
+                    "spec": {
+                        "type": "ClusterIP",
+                        "selector": {"app": plat_ca_name},
+                        "ports": [{"name": "ca-internal", "port": 8090, "targetPort": 8090}],
+                    },
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": f"{plat_ca_name}-federation", "namespace": ns},
+                    "spec": {
+                        "type": "NodePort",
+                        "selector": {"app": plat_ca_name},
+                        "ports": [
+                            {
+                                "name": "ca-fed-ro",
+                                "port": 8094,
+                                "targetPort": 8094,
+                                "nodePort": int(ports["ca_federation"]),
+                            }
+                        ],
+                    },
+                },
+                # 2. Persistent Volume Claim for SQLite WAL AgentCard & Quarantine Storage
+                {
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": "discovery-platform-data", "namespace": ns},
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"],
+                        "resources": {"requests": {"storage": "256Mi"}},
+                    },
+                },
+                # 3. Neutral Persistent Cross-Domain Discovery Platform (`spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform`)
+                {
+                    "apiVersion": "v1",
+                    "kind": "ServiceAccount",
+                    "metadata": {"name": plat_dir_name, "namespace": ns},
+                },
+                {
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "metadata": {"name": plat_dir_name, "namespace": ns},
+                    "spec": {
+                        "replicas": 1,
+                        "strategy": {"type": "Recreate"},
+                        "selector": {"matchLabels": {"app": plat_dir_name}},
+                        "template": {
+                            "metadata": {
+                                "labels": {
+                                    "app": plat_dir_name,
+                                    "lct.io/trust-domain": spec.trust_domain,
+                                }
+                            },
+                            "spec": {
+                                "serviceAccountName": plat_dir_name,
+                                "automountServiceAccountToken": False,
+                                "securityContext": {
+                                    "fsGroup": 2000,
+                                    "runAsNonRoot": True,
+                                    "runAsUser": 1000,
+                                    "runAsGroup": 2000,
+                                },
+                                "volumes": [
+                                    {"name": "lct-mtls-ram", "emptyDir": {"medium": "Memory"}},
+                                    {
+                                        "name": "discovery-platform-data",
+                                        "persistentVolumeClaim": {
+                                            "claimName": "discovery-platform-data"
+                                        },
+                                    },
+                                    *_identity_addressing_volumes(include_node_locator=False),
+                                    {
+                                        "name": "lct-sa-token",
+                                        "projected": {
+                                            "sources": [
+                                                {
+                                                    "serviceAccountToken": {
+                                                        "path": "token",
+                                                        "expirationSeconds": 600,
+                                                        "audience": "lct-federation-ca",
+                                                    }
+                                                },
+                                                {
+                                                    "configMap": {
+                                                        "name": "kube-root-ca.crt",
+                                                        "items": [
+                                                            {"key": "ca.crt", "path": "ca.crt"}
+                                                        ],
+                                                    }
+                                                },
+                                            ]
+                                        },
+                                    },
+                                ],
+                                "containers": [
+                                    {
+                                        "name": plat_dir_name,
+                                        "image": image,
+                                        "imagePullPolicy": "Never",
+                                        "args": ["--role", "discovery-platform"],
+                                        "env": [
+                                            {"name": "LCT_IDENTITY_ADDRESSING", "value": "true"},
+                                            {"name": "REGISTRY_MODE", "value": "platform"},
+                                            {"name": "LOCAL_CA_URL", "value": plat_local_ca},
+                                            {
+                                                "name": "DIRECTORY_FEDERATION_PORT",
+                                                "value": "8491",
+                                            },
+                                            {
+                                                "name": "LCT_DIRECTORY_DB_PATH",
+                                                "value": "/var/lib/lct-directory/cards.sqlite3",
+                                            },
+                                            {"name": "LCT_SEEDS_DIR", "value": "/etc/lct-seeds"},
+                                            {
+                                                "name": "LCT_PERSISTED_DESCRIPTORS_FILE",
+                                                "value": "/var/lib/lct-directory/learned_descriptors.json",
+                                            },
+                                            {
+                                                "name": "LCT_SEED_DESCRIPTORS_FALLBACK_FILE",
+                                                "value": "/etc/lct-descriptors/descriptors.json",
+                                            },
+                                            {
+                                                "name": "LCT_MTLS_RAM_DIR",
+                                                "value": "/var/run/lct-mtls-ram",
+                                            },
+                                            {
+                                                "name": "LCT_TRUST_ANCHORS_DIR",
+                                                "value": "/etc/lct-anchors",
+                                            },
+                                            {
+                                                "name": "LCT_REQUIRE_PINNED_ANCHORS",
+                                                "value": "true" if require_pinned_anchors else "false",
+                                            },
+                                            {"name": "LCT_WAIT_FOR_PEERS_ON_BOOT", "value": "false"},
+                                            {
+                                                "name": "LCT_SVID_TTL_SECONDS",
+                                                "value": str(int(svid_ttl_seconds)),
+                                            },
+                                        ],
+                                        "ports": [
+                                            {"containerPort": 8091, "name": "dir-internal"},
+                                            {"containerPort": 8491, "name": "dir-fed-mtls"},
+                                        ],
+                                        "volumeMounts": [
+                                            {
+                                                "name": "lct-sa-token",
+                                                "mountPath": "/var/run/lct-sa",
+                                                "readOnly": True,
+                                            },
+                                            {
+                                                "name": "lct-mtls-ram",
+                                                "mountPath": "/var/run/lct-mtls-ram",
+                                            },
+                                            {
+                                                "name": "discovery-platform-data",
+                                                "mountPath": "/var/lib/lct-directory",
+                                            },
+                                            *_identity_addressing_mounts(include_node_locator=False),
+                                        ],
+                                        "livenessProbe": {
+                                            "httpGet": {"path": "/healthz", "port": 8091},
+                                            "initialDelaySeconds": 10,
+                                            "periodSeconds": 10,
+                                            "timeoutSeconds": 5,
+                                            "failureThreshold": 6,
+                                        },
+                                        "readinessProbe": {
+                                            "httpGet": {"path": "/readyz", "port": 8091},
+                                            "initialDelaySeconds": 1,
+                                            "periodSeconds": 2,
+                                            "timeoutSeconds": 5,
+                                        },
+                                    }
+                                ],
+                            },
+                        },
+                    },
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": plat_dir_name, "namespace": ns},
+                    "spec": {
+                        "type": "ClusterIP",
+                        "selector": {"app": plat_dir_name},
+                        "ports": [{"name": "dir-internal", "port": 8091, "targetPort": 8091}],
+                    },
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": f"{plat_dir_name}-federation", "namespace": ns},
+                    "spec": {
+                        "type": "NodePort",
+                        "selector": {"app": plat_dir_name},
+                        "ports": [
+                            {
+                                "name": "dir-fed-mtls",
+                                "port": 8491,
+                                "targetPort": 8491,
+                                "nodePort": int(ports["discovery_platform"]),
+                            }
+                        ],
+                    },
+                },
+            ]
+        )
+        return yaml.safe_dump_all(docs, sort_keys=False)
+
     if role == "alpha":
         local_ca = f"http://alpha-ca.{ns}.svc.cluster.local:8090"
-        local_dir = f"http://alpha-directory.{ns}.svc.cluster.local:8091"
+        local_dir = (
+            ""
+            if norm_reg == "platform"
+            else f"http://alpha-directory.{ns}.svc.cluster.local:8091"
+        )
         local_rev = f"http://alpha-revocation.{ns}.svc.cluster.local:8092"
         local_sts = (
             f"http://alpha-sts.{ns}.svc.cluster.local:8095" if sts_enabled else None
@@ -2271,7 +2810,7 @@ def render_role_k8s_manifests(
                 image=image,
                 ca_fed_nodeport=ports["ca_federation"],
                 ca_audit_nodeport=ports.get("ca_audit"),
-                dir_fed_nodeport=ports["directory_federation"],
+                dir_fed_nodeport=ports.get("directory_federation"),
                 rev_fed_nodeport=ports["revocation_federation"],
                 svid_ttl_seconds=svid_ttl_seconds,
                 require_pinned_anchors=require_pinned_anchors,
@@ -2279,7 +2818,7 @@ def render_role_k8s_manifests(
                 sts_enabled=sts_enabled,
                 require_oidc_user_token=(norm_top == "workspace" and sts_enabled),
                 registry_mode=norm_reg,
-                include_directory=True,
+                include_directory=(norm_reg != "platform"),
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
                 consent_issuer_policy=alpha_consent_policy,
@@ -2314,6 +2853,7 @@ def render_role_k8s_manifests(
                     owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
                     allowed_co_auth_tools="calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats",
                     registry_mode=norm_reg,
+                    **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
                     authorized_auditors=auditor_spiffe_csv,
                 )
@@ -2354,6 +2894,7 @@ def render_role_k8s_manifests(
                         owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
                         allowed_co_auth_tools="calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats",
                         registry_mode=norm_reg,
+                        **platform_agent_kwargs,
                         audit_mode=eff_audit_mode,
                         authorized_auditors=auditor_spiffe_csv,
                     )
@@ -2381,6 +2922,7 @@ def render_role_k8s_manifests(
                     delegation_mode=delegation_mode,
                     local_sts_url=local_sts,
                     registry_mode=norm_reg,
+                    **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
                     authorized_auditors=auditor_spiffe_csv,
                 )
@@ -2433,6 +2975,11 @@ def render_role_k8s_manifests(
             {"name": "ALPHA_DIR_URL", "value": local_dir},
             {"name": "ALPHA_REV_URL", "value": local_rev},
         ]
+        if norm_reg == "platform":
+            gw_env.append({"name": "DISCOVERY_PLATFORM_TRUST_DOMAIN", "value": eff_plat_domain})
+            gw_env.append({"name": "DISCOVERY_PLATFORM_SPIFFE_ID", "value": eff_plat_spiffe})
+            if eff_plat_url:
+                gw_env.append({"name": "DISCOVERY_PLATFORM_URL", "value": eff_plat_url})
         if local_sts:
             gw_env.append({"name": "LOCAL_STS_URL", "value": local_sts})
         if eff_audit_mode:
@@ -2549,7 +3096,7 @@ def render_role_k8s_manifests(
         local_ca = f"http://beta-ca.{ns}.svc.cluster.local:8090"
         local_dir = (
             ""
-            if norm_reg == "centralized"
+            if norm_reg in ("centralized", "platform")
             else f"http://beta-directory.{ns}.svc.cluster.local:8091"
         )
         local_rev = f"http://beta-revocation.{ns}.svc.cluster.local:8092"
@@ -2622,6 +3169,7 @@ def render_role_k8s_manifests(
                     owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
                     allowed_co_auth_tools="calendar_free_busy,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats",
                     registry_mode=norm_reg,
+                    **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
                     authorized_auditors=auditor_spiffe_csv,
                 )
@@ -2655,6 +3203,7 @@ def render_role_k8s_manifests(
                     owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
                     allowed_co_auth_tools="calendar_free_busy,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats",
                     registry_mode=norm_reg,
+                    **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
                     authorized_auditors=auditor_spiffe_csv,
                 )
@@ -2684,6 +3233,7 @@ def render_role_k8s_manifests(
                     peer_name="dave",
                     peer_owner_sub="user:dave@org-beta.io",
                     registry_mode=norm_reg,
+                    **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
                     authorized_auditors=auditor_spiffe_csv,
                 )
@@ -2863,6 +3413,7 @@ def render_role_k8s_manifests(
                 local_sts_url=local_sts,
                 allowed_scanner_spiffe_ids="spiffe://org-beta.io/ns/lineage-beta/sa/assistant-dave",
                 registry_mode=norm_reg,
+                **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
             )
@@ -2891,6 +3442,7 @@ def render_role_k8s_manifests(
                 local_sts_url=local_sts,
                 allowed_scanner_spiffe_ids="spiffe://org-beta.io/ns/lineage-beta/sa/assistant-dave",
                 registry_mode=norm_reg,
+                **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
             )
@@ -2919,6 +3471,7 @@ def render_role_k8s_manifests(
                 local_sts_url=local_sts,
                 allowed_scanner_spiffe_ids="spiffe://org-beta.io/ns/lineage-beta/sa/assistant-dave",
                 registry_mode=norm_reg,
+                **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
             )
@@ -2929,7 +3482,7 @@ def render_role_k8s_manifests(
     local_ca = f"http://payment-ca.{ns}.svc.cluster.local:8090"
     local_dir = (
         ""
-        if norm_reg == "centralized"
+        if norm_reg in ("centralized", "platform")
         else f"http://payment-directory.{ns}.svc.cluster.local:8091"
     )
     local_rev = f"http://payment-revocation.{ns}.svc.cluster.local:8092"
@@ -3001,6 +3554,7 @@ def render_role_k8s_manifests(
                 owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
                 allowed_co_auth_tools="calendar_free_busy,sign_release,commit_joint_change,cohort_aggregate_stats",
                 registry_mode=norm_reg,
+                **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
             )
@@ -3034,6 +3588,7 @@ def render_role_k8s_manifests(
                 owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
                 allowed_co_auth_tools="calendar_free_busy,sign_release,commit_joint_change,cohort_aggregate_stats",
                 registry_mode=norm_reg,
+                **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
             )
@@ -3061,6 +3616,7 @@ def render_role_k8s_manifests(
                 local_sts_url=local_sts,
                 allowed_scanner_spiffe_ids="spiffe://org-beta.io/ns/lineage-beta/sa/assistant-dave",
                 registry_mode=norm_reg,
+                **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
             )
@@ -3089,6 +3645,7 @@ def render_role_k8s_manifests(
             delegation_mode=delegation_mode,
             local_sts_url=local_sts,
             registry_mode=norm_reg,
+            **platform_agent_kwargs,
             audit_mode=eff_audit_mode,
             authorized_auditors=auditor_spiffe_csv,
         )
@@ -3114,6 +3671,7 @@ def render_role_k8s_manifests(
             delegation_mode=delegation_mode,
             local_sts_url=local_sts,
             registry_mode=norm_reg,
+            **platform_agent_kwargs,
             audit_mode=eff_audit_mode,
             authorized_auditors=auditor_spiffe_csv,
         )
@@ -3139,6 +3697,7 @@ def render_role_k8s_manifests(
             delegation_mode=delegation_mode,
             local_sts_url=local_sts,
             registry_mode=norm_reg,
+            **platform_agent_kwargs,
             audit_mode=eff_audit_mode,
             authorized_auditors=auditor_spiffe_csv,
         )
@@ -3323,8 +3882,8 @@ def _ensure_in_memory_oauth_secret(
     import_creds_json: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create or reuse in-memory OAuth 2.0 / Keycloak realm K8s Secrets (never written to host disk)."""
-    if role == "audit":
-        return {"role": role, "oauth_secret": "skipped_for_audit"}
+    if role in ("audit", "platform"):
+        return {"role": role, "oauth_secret": f"skipped_for_{role}"}
     spec = ROLE_SPECS[role]
     eng = (sts_engine or "lightweight").strip().lower()
     if eng == "none":
@@ -3411,8 +3970,8 @@ def _ensure_in_memory_llm_secret(role: str, api_key: str) -> Dict[str, Any]:
     clean_key = (api_key or "").strip()
     if not clean_key:
         return {"role": role, "llm_secret": "skipped_empty"}
-    if role == "audit":
-        return {"role": role, "llm_secret": "skipped_for_audit"}
+    if role in ("audit", "platform"):
+        return {"role": role, "llm_secret": f"skipped_for_{role}"}
     spec = ROLE_SPECS[role]
     sec_doc = {
         "apiVersion": "v1",
@@ -3445,6 +4004,9 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_alloc.add_argument("--check-host-free", action="store_true")
     p_alloc.add_argument("--topology", default="travel")
     p_alloc.add_argument("--registry-mode", default="federated")
+    p_alloc.add_argument("--discovery-platform-url", default="")
+    p_alloc.add_argument("--discovery-platform-spiffe-id", default="")
+    p_alloc.add_argument("--discovery-platform-domain", default="")
     p_alloc.add_argument("--with-pi-agent", action="store_true")
 
     p_kind = sub.add_parser("kind-config")
@@ -3452,6 +4014,9 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_kind.add_argument("--ports-json", default="")
     p_kind.add_argument("--topology", default="travel")
     p_kind.add_argument("--registry-mode", default="federated")
+    p_kind.add_argument("--discovery-platform-url", default="")
+    p_kind.add_argument("--discovery-platform-spiffe-id", default="")
+    p_kind.add_argument("--discovery-platform-domain", default="")
     p_kind.add_argument("--with-pi-agent", action="store_true")
 
     p_dns = sub.add_parser("sanitize-coredns")
@@ -3485,6 +4050,9 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_man.add_argument("--delegation-mode", default="lct")
     p_man.add_argument("--topology", default="travel")
     p_man.add_argument("--registry-mode", default="federated")
+    p_man.add_argument("--discovery-platform-url", default="")
+    p_man.add_argument("--discovery-platform-spiffe-id", default="")
+    p_man.add_argument("--discovery-platform-domain", default="")
     p_man.add_argument("--audit-mode", default="")
     p_man.add_argument("--with-pi-agent", action="store_true")
     p_man.add_argument("--pi-agent-image", default="lineage-pi-agent:m11")
@@ -3517,6 +4085,8 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 topology=args.topology,
                 with_pi_agent=bool(args.with_pi_agent),
                 registry_mode=args.registry_mode,
+                discovery_platform_url=(args.discovery_platform_url.strip() or None),
+                discovery_platform_domain=(args.discovery_platform_domain.strip() or None),
             )
             if existing is not None:
                 out_map[r] = existing
@@ -3532,6 +4102,8 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 topology=args.topology,
                 with_pi_agent=bool(args.with_pi_agent),
                 registry_mode=args.registry_mode,
+                discovery_platform_url=(args.discovery_platform_url.strip() or None),
+                discovery_platform_domain=(args.discovery_platform_domain.strip() or None),
             )
             out_map[r] = r_ports
             reserved.update(r_ports.values())
@@ -3547,6 +4119,8 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 topology=args.topology,
                 with_pi_agent=bool(args.with_pi_agent),
                 registry_mode=args.registry_mode,
+                discovery_platform_url=(args.discovery_platform_url.strip() or None),
+                discovery_platform_domain=(args.discovery_platform_domain.strip() or None),
             )
         )
         return 0
@@ -3599,6 +4173,8 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 topology=args.topology,
                 with_pi_agent=bool(args.with_pi_agent),
                 registry_mode=args.registry_mode,
+                discovery_platform_url=(args.discovery_platform_url.strip() or None),
+                discovery_platform_domain=(args.discovery_platform_domain.strip() or None),
             )
         )
         seeds = [normalize_seed_endpoint(s) for s in (args.seed or []) if s and s.strip()]
@@ -3618,6 +4194,9 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
                 delegation_mode=args.delegation_mode,
                 topology=args.topology,
                 registry_mode=args.registry_mode,
+                discovery_platform_url=(args.discovery_platform_url.strip() or None),
+                discovery_platform_spiffe_id=(args.discovery_platform_spiffe_id.strip() or None),
+                discovery_platform_domain=(args.discovery_platform_domain.strip() or None),
                 audit_mode=(args.audit_mode.strip() or None),
                 with_pi_agent=bool(args.with_pi_agent),
                 pi_agent_image=args.pi_agent_image,

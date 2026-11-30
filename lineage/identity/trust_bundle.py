@@ -120,6 +120,11 @@ class TrustBundleResolver:
         with self._lock:
             return sorted(self._domain_keys.keys())
 
+    def has_domain(self, trust_domain: str) -> bool:
+        norm_td = str(trust_domain or "").strip().lower()
+        with self._lock:
+            return bool(self._domain_keys.get(norm_td))
+
     def evict_domain(self, trust_domain: str) -> None:
         """Remove a domain's keys immediately (e.g. upon trust anchor pin invalidation)."""
         norm_td = trust_domain.strip().lower()

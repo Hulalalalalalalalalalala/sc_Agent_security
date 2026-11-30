@@ -224,7 +224,7 @@ class AutonomousDomainCAService:
             collector_client=remote_collector,
             stream_id=f"spiffe://{trust_domain}/authority/root",
             best_effort_remote=best_effort_audit,
-            authorized_auditors=authorized_auditors,
+            authorized_auditors=authorized_auditors or (),
         )
         self.http = ManagedHTTPService(
             service_name=f"domain-ca-{trust_domain}",

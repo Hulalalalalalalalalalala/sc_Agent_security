@@ -87,6 +87,15 @@ class DualReuseThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
 
+    def server_bind(self) -> None:
+        # Bypass stdlib HTTPServer.server_bind's blocking socket.getfqdn("0.0.0.0") reverse-DNS lookup
+        import socketserver
+
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
 
 @dataclass
 class SSEResponse:

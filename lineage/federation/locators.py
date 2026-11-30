@@ -54,6 +54,7 @@ DESCRIPTOR_SERVICE_KEYS: Tuple[str, ...] = (
     "ca_bundle",
     "ca_audit",
     "directory_federation",
+    "discovery_platform",
     "revocation_federation",
     "audit_collector",
     "oauth_sts",
@@ -148,6 +149,7 @@ class SignedDomainDescriptor:
                     raise DescriptorVerificationError(f"Invalid descriptor locator: {exc}") from exc
                 if key in (
                     "directory_federation",
+                    "discovery_platform",
                     "revocation_federation",
                     "audit_collector",
                     "yellow_pages",

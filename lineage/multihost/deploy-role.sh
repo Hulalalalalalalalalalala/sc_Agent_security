@@ -67,6 +67,9 @@ ENABLE_FAULT_INJECTION="false"
 LLM_API_KEY_FILE=""
 TOPOLOGY="travel"
 REGISTRY_MODE="federated"
+DISCOVERY_PLATFORM_URL=""
+DISCOVERY_PLATFORM_SPIFFE_ID=""
+DISCOVERY_PLATFORM_DOMAIN=""
 AUDIT_MODE=""
 OAUTH_CREDS_FILE=""
 AUTO_PIN_LOCAL="true"
@@ -79,14 +82,17 @@ usage() {
   cat <<'EOF'
 Usage:
   bash lineage/multihost/deploy-role.sh \
-    --roles alpha|beta|pay|audit|all \
+    --roles alpha|beta|pay|audit|platform|all \
     [--seed <peer_ip:port>]... \
     [--advertise-ip <LAN_IPv4>] \
     [--discover mdns] \
     [--sts-engine auto|keycloak|lightweight|none] [--with-keycloak] \
     [--delegation-mode lct|dual|oauth_centralized|oauth_federated] \
     [--enable-fault-injection] [--llm-api-key-file <file>] [--recreate] \
-    [--topology travel|workspace] [--registry-mode federated|centralized] \
+    [--topology travel|workspace] [--registry-mode federated|centralized|platform] \
+    [--discovery-platform-url https://<host>:<port>] \
+    [--discovery-platform-spiffe-id spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform] \
+    [--discovery-platform-domain org-platform.io] \
     [--with-pi-agent] [--pi-agent-image lineage-pi-agent:m11] [--pi-llm-model qwen2.5:3b] \
     [--audit-mode centralized|decentralized] \
     [--oauth-creds-file <file>] \
@@ -114,6 +120,9 @@ while [[ $# -gt 0 ]]; do
     --recreate) RECREATE_CLUSTER="true"; shift ;;
     --topology) TOPOLOGY="${2:-}"; shift 2 ;;
     --registry-mode) REGISTRY_MODE="${2:-}"; shift 2 ;;
+    --discovery-platform-url) DISCOVERY_PLATFORM_URL="${2:-}"; shift 2 ;;
+    --discovery-platform-spiffe-id) DISCOVERY_PLATFORM_SPIFFE_ID="${2:-}"; shift 2 ;;
+    --discovery-platform-domain) DISCOVERY_PLATFORM_DOMAIN="${2:-}"; shift 2 ;;
     --with-pi-agent) WITH_PI_AGENT="true"; shift ;;
     --pi-agent-image) PI_IMAGE_TAG="${2:-}"; shift 2 ;;
     --pi-llm-model) PI_LLM_MODEL="${2:-}"; shift 2 ;;
@@ -161,8 +170,19 @@ restore_kube_context() {
 ORIG_KUBE_CTX="$(kubectl config current-context 2>/dev/null || true)"
 trap 'restore_kube_context "${ORIG_KUBE_CTX}"' EXIT
 
+PLAT_GEN_FLAGS=()
+if [[ -n "${DISCOVERY_PLATFORM_URL}" ]]; then
+  PLAT_GEN_FLAGS+=(--discovery-platform-url "${DISCOVERY_PLATFORM_URL}")
+fi
+if [[ -n "${DISCOVERY_PLATFORM_SPIFFE_ID}" ]]; then
+  PLAT_GEN_FLAGS+=(--discovery-platform-spiffe-id "${DISCOVERY_PLATFORM_SPIFFE_ID}")
+fi
+if [[ -n "${DISCOVERY_PLATFORM_DOMAIN}" ]]; then
+  PLAT_GEN_FLAGS+=(--discovery-platform-domain "${DISCOVERY_PLATFORM_DOMAIN}")
+fi
+
 if [[ "${SKIP_PREFLIGHT}" != "true" ]]; then
-  PF_ARGS=(--roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" --llm-url "${LLM_URL}" --llm-model "${LLM_MODEL}")
+  PF_ARGS=(--roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PLAT_GEN_FLAGS[@]+"${PLAT_GEN_FLAGS[@]}"} --llm-url "${LLM_URL}" --llm-model "${LLM_MODEL}")
   if [[ "${WITH_PI_AGENT}" == "true" ]]; then
     PF_ARGS+=(--with-pi-agent --pi-llm-model "${PI_LLM_MODEL}")
   fi
@@ -193,7 +213,7 @@ FAULT_GEN_FLAGS=()
 if [[ "${ENABLE_FAULT_INJECTION}" == "true" ]]; then
   FAULT_GEN_FLAGS=(--enable-fault-injection)
 fi
-ALLOC_ARGS=(allocate-ports --roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" --check-host-free ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"})
+ALLOC_ARGS=(allocate-ports --roles "${ROLES_SPEC}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PLAT_GEN_FLAGS[@]+"${PLAT_GEN_FLAGS[@]}"} --check-host-free ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"})
 if [[ -n "${BASE_PORT}" ]]; then
   ALLOC_ARGS+=(--base-port "${BASE_PORT}")
 fi
@@ -248,7 +268,7 @@ fi
 
 resolve_role_sts_engine() {
   local role_name="${1}"
-  if [[ "${role_name}" == "audit" ]]; then
+  if [[ "${role_name}" == "audit" || "${role_name}" == "platform" ]]; then
     echo "none"
     return
   fi
@@ -307,7 +327,7 @@ for r in ${ROLES_LIST}; do
     if [[ "${RECREATE_CLUSTER}" == "true" ]]; then
       echo "[deploy] Recreating existing Kind cluster '${cname}' (--recreate)..."
       kind delete cluster --name "${cname}"
-      "${PY_BIN}" -m lineage.multihost.config_gen kind-config --role "${r}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} --ports-json "${role_ports_j}" | \
+      "${PY_BIN}" -m lineage.multihost.config_gen kind-config --role "${r}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PLAT_GEN_FLAGS[@]+"${PLAT_GEN_FLAGS[@]}"} ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} --ports-json "${role_ports_j}" | \
         kind create cluster --name "${cname}" ${KIND_IMG_ARGS[@]+"${KIND_IMG_ARGS[@]}"} --config -
     else
       if ! "${PY_BIN}" - "${r}" "${role_ports_j}" <<'PYEOF'
@@ -329,7 +349,7 @@ PYEOF
     fi
   else
     echo "[deploy] Creating Kind cluster '${cname}' with local extraPortMappings (${role_ports_j})..."
-    "${PY_BIN}" -m lineage.multihost.config_gen kind-config --role "${r}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} --ports-json "${role_ports_j}" | \
+    "${PY_BIN}" -m lineage.multihost.config_gen kind-config --role "${r}" --topology "${TOPOLOGY}" --registry-mode "${REGISTRY_MODE}" ${PLAT_GEN_FLAGS[@]+"${PLAT_GEN_FLAGS[@]}"} ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} --ports-json "${role_ports_j}" | \
       kind create cluster --name "${cname}" ${KIND_IMG_ARGS[@]+"${KIND_IMG_ARGS[@]}"} --config -
   fi
   restore_kube_context "${ORIG_KUBE_CTX}"
@@ -418,6 +438,7 @@ for r in ${ROLES_LIST}; do
     ${FAULT_GEN_FLAGS[@]+"${FAULT_GEN_FLAGS[@]}"} \
     --topology "${TOPOLOGY}" \
     --registry-mode "${REGISTRY_MODE}" \
+    ${PLAT_GEN_FLAGS[@]+"${PLAT_GEN_FLAGS[@]}"} \
     ${PI_GEN_FLAGS[@]+"${PI_GEN_FLAGS[@]}"} \
     --pi-agent-image "${PI_IMAGE_TAG}" \
     --pi-llm-model "${PI_LLM_MODEL}" \
@@ -449,13 +470,18 @@ for r in ${ROLES_LIST}; do
   ns="lineage-${r}"
   r_sts_eng="$(lookup_role_sts_engine "${r}")"
   case "${r}" in
-    alpha) ca_dep="alpha-ca"; sts_dep="alpha-sts" ;;
-    beta)  ca_dep="beta-ca";  sts_dep="beta-sts" ;;
-    pay)   ca_dep="payment-ca"; sts_dep="payment-sts" ;;
-    audit) ca_dep="audit-ca"; sts_dep="" ;;
+    alpha)    ca_dep="alpha-ca";    sts_dep="alpha-sts" ;;
+    beta)     ca_dep="beta-ca";     sts_dep="beta-sts" ;;
+    pay)      ca_dep="payment-ca";  sts_dep="payment-sts" ;;
+    audit)    ca_dep="audit-ca";    sts_dep="" ;;
+    platform) ca_dep="platform-ca"; sts_dep="" ;;
   esac
   echo "[deploy] Waiting for ${ca_dep} (${ctx}) to become Ready..."
   kubectl --context "${ctx}" -n "${ns}" rollout status "deploy/${ca_dep}" --timeout=120s >/dev/null
+  if [[ "${r}" == "platform" ]]; then
+    echo "[deploy] Waiting for discovery-platform (${ctx}) to become Ready..."
+    kubectl --context "${ctx}" -n "${ns}" rollout status "deploy/discovery-platform" --timeout=120s >/dev/null
+  fi
   if [[ -n "${sts_dep}" && "${r_sts_eng}" != "none" ]]; then
     echo "[deploy] Waiting for ${sts_dep} (${r_sts_eng}, ${ctx}) to become Ready..."
     kubectl --context "${ctx}" -n "${ns}" rollout status "deploy/${sts_dep}" --timeout=360s >/dev/null
@@ -531,6 +557,22 @@ PYEOF
   if [[ -n "${seed_ep}" ]]; then
     echo "  [seed:${r}] --seed ${seed_ep}"
   fi
+  if [[ "${r}" == "platform" ]]; then
+    plat_ep="$("${PY_BIN}" - <<'PYEOF'
+import json, subprocess
+p = subprocess.run(["kubectl", "--context", "kind-lctmh-platform", "-n", "lineage-platform", "get", "cm", "lct-node-locator", "-o", "json"], capture_output=True, text=True)
+if p.returncode == 0 and p.stdout.strip():
+    d = json.loads(json.loads(p.stdout).get("data", {}).get("locator.json", "{}") or "{}")
+    dp_port = (d.get("ports") or {}).get("discovery_platform")
+    locs = d.get("locators") or []
+    if dp_port and locs:
+        print(f"https://{locs[0]['host']}:{dp_port}")
+PYEOF
+)"
+    if [[ -n "${plat_ep}" ]]; then
+      echo "  [platform] --registry-mode platform --discovery-platform-url ${plat_ep} --discovery-platform-spiffe-id spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform"
+    fi
+  fi
 done
 for anc_entry in "${ANCHOR_LINES[@]}"; do
   echo "  ${anc_entry}"
@@ -555,7 +597,7 @@ else:
     print(len(pins))
 PYEOF
 )"
-    if [[ "${r}" != "audit" && "${pinned_cnt}" -lt 2 ]]; then
+    if [[ "${r}" != "audit" && "${r}" != "platform" && "${pinned_cnt}" -lt 2 ]]; then
       echo "[deploy] NOTE (${ctx}): Local CA & STS are Ready (${pinned_cnt} domain pinned in lct-trust-anchors)."
       echo "         Skipping peer-dependent workload wait until peer machine trust anchors & seeds are pinned via 'multihost.sh trust add' / 'seeds add'."
     else
