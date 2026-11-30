@@ -1272,8 +1272,22 @@ class LeafVerifier:
                 for exp_ch in expired_chains:
                     if exp_ch.root_block_hash in re_anchored_roots:
                         try:
+                            eval_ts = require_finite_timestamp(
+                                exp_ch.leaf.iat, "re_anchored_leaf.iat"
+                            )
+                            root_iat = require_finite_timestamp(
+                                exp_ch.root.iat, "re_anchored_root.iat"
+                            )
+                            if eval_ts > (ts + self.clock_skew):
+                                raise TokenError(
+                                    "Re-anchored branch leaf iat is in the future"
+                                )
+                            if eval_ts < (root_iat - self.clock_skew):
+                                raise TokenError(
+                                    "Re-anchored branch leaf iat precedes root iat"
+                                )
                             self.verify_single_chain_full(
-                                exp_ch, now=exp_ch.root.iat, check_revocation=False
+                                exp_ch, now=eval_ts, check_revocation=False
                             )
                         except (TokenError, CryptoError) as exc:
                             return _finish(

@@ -571,3 +571,97 @@ class NodeLocatorWatcher:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+
+
+_K8S_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+
+def derive_k8s_cluster_local_https_origin(
+    spiffe_id: str,
+    *,
+    expected_trust_domain: Optional[str] = None,
+    port: int = 8443,
+) -> Optional[str]:
+    """Derive `https://<sa>.<ns>.svc.cluster.local:<port>` strictly from `spiffe://<td>/ns/<ns>/sa/<sa>`.
+
+    Returns `None` if `spiffe_id` is malformed, does not match `/ns/<ns>/sa/<sa>`,
+    or either `<ns>` / `<sa>` violates RFC 1123 DNS label syntax (`_K8S_DNS_LABEL_RE`).
+    """
+    if not isinstance(spiffe_id, str) or not spiffe_id.strip():
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return None
+    try:
+        parsed = SpiffeId.parse(spiffe_id.strip())
+    except IdentityError:
+        return None
+    if (
+        expected_trust_domain is not None
+        and parsed.trust_domain.lower() != str(expected_trust_domain).strip().lower()
+    ):
+        return None
+    parts = parsed.path.split("/")[1:]
+    if len(parts) != 4 or parts[0] != "ns" or parts[2] != "sa":
+        return None
+    ns_label, sa_label = parts[1], parts[3]
+    # Reject internal control-plane virtual namespaces like `/ns/sys/sa/revocation`
+    if ns_label == "sys":
+        return None
+    if not _K8S_DNS_LABEL_RE.match(ns_label) or not _K8S_DNS_LABEL_RE.match(sa_label):
+        return None
+    return f"https://{sa_label}.{ns_label}.svc.cluster.local:{port}"
+
+
+def resolve_preferred_card_origins(
+    card: Any,
+    local_trust_domain: str,
+    in_kubernetes: Optional[bool] = None,
+    *,
+    return_origins: bool = False,
+) -> List[str]:
+    """Return prioritized outbound origins for `card`, prepending same-domain K8s `.svc.cluster.local:8443`.
+
+    Eliminates Windows WSL2 / Kind hairpin NAT blackholes when two pods inside the same
+    sovereign Kubernetes cluster (`card.trust_domain == local_trust_domain` and
+    `KUBERNETES_SERVICE_HOST` set) communicate, while keeping signed external LAN
+    `IP:NodePort` origins immediately behind as automatic fallback.
+    Never synthesizes `.svc.cluster.local` for cross-domain peers or outside Kubernetes.
+    """
+    raw_list = (
+        card.candidate_return_origins() if return_origins else card.candidate_origins()
+    )
+    base_origins: List[str] = []
+    for item in raw_list or ():
+        s = str(item or "").strip().rstrip("/")
+        if s and s not in base_origins:
+            base_origins.append(s)
+
+    in_k8s = (
+        bool(os.environ.get("KUBERNETES_SERVICE_HOST", "").strip())
+        if in_kubernetes is None
+        else bool(in_kubernetes)
+    )
+    clean_local_td = str(local_trust_domain or "").strip().lower()
+    card_td = str(getattr(card, "trust_domain", "") or "").strip().lower()
+    if (
+        not in_k8s
+        or not clean_local_td
+        or card_td != clean_local_td
+        or not base_origins
+        or not all(u.lower().startswith("https://") for u in base_origins)
+    ):
+        return base_origins
+
+    cluster_origin = derive_k8s_cluster_local_https_origin(
+        str(getattr(card, "spiffe_id", "") or ""),
+        expected_trust_domain=clean_local_td,
+        port=8443,
+    )
+    if not cluster_origin:
+        return base_origins
+
+    out: List[str] = [cluster_origin]
+    for orig in base_origins:
+        if orig not in out:
+            out.append(orig)
+    return out

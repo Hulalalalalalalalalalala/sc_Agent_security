@@ -26,6 +26,7 @@ import httpx
 
 from lineage.audit.logger import AuditEventType, AuditStreamEmitter
 from lineage.common.http_utils import validate_origin_form_target
+from lineage.common.locators import resolve_preferred_card_origins
 from lineage.common.mtls import WorkloadMTLSBundle
 from lineage.identity.spiffe import WorkloadIdentity
 from lineage.identity.trust_bundle import TrustBundleResolver
@@ -151,7 +152,9 @@ class ResilientDelegationCoordinator:
             clean_tp = tp_path + (f"?{tp_query}" if tp_query else "")
             cand_origins = [
                 validate_clean_endpoint_url(orig, "candidate.endpoint")
-                for orig in candidate.candidate_origins()
+                for orig in resolve_preferred_card_origins(
+                    candidate, self.identity.trust_domain
+                )
             ]
             primary_target_url = f"{cand_origins[0].rstrip('/')}{clean_tp}"
             sp_primary = urlsplit(primary_target_url)
@@ -569,7 +572,9 @@ class ResilientDelegationCoordinator:
             anc_endpoints: List[str] = []
             anc_card = self.directory_client.get_agent(anc_spiffe_id)
             if anc_card is not None:
-                for orig in anc_card.candidate_return_origins():
+                for orig in resolve_preferred_card_origins(
+                    anc_card, self.identity.trust_domain, return_origins=True
+                ):
                     if orig and orig not in anc_endpoints:
                         anc_endpoints.append(orig)
             if anc_spiffe_id in child_token.root.ancestor_keys:
@@ -662,6 +667,7 @@ def _resolve_trusted_skipped_endpoints(
     token: LineageToken,
     skipped_spiffe_id: str,
     directory_client: Optional[AgentDirectoryClient] = None,
+    local_trust_domain: str = "",
 ) -> List[str]:
     """Resolve cryptographically attested clean origin endpoints for `skipped_spiffe_id`."""
     urls: List[str] = []
@@ -680,9 +686,11 @@ def _resolve_trusted_skipped_endpoints(
         try:
             card = directory_client.get_agent(skipped_spiffe_id)
             if card is not None:
-                for orig in card.candidate_origins():
+                for orig in resolve_preferred_card_origins(card, local_trust_domain):
                     _add_clean(orig, "AgentCard.locator")
-                for ret_orig in card.candidate_return_origins():
+                for ret_orig in resolve_preferred_card_origins(
+                    card, local_trust_domain, return_origins=True
+                ):
                     _add_clean(ret_orig, "AgentCard.return_locator")
         except ResilienceError:
             raise
@@ -776,7 +784,10 @@ def verify_and_accept_skip_level_request(
     # 4. ACTIVE LIVENESS PROBE OF ALL SKIPPED INTERMEDIATE ANCESTORS (`[HIGH-01]` & `[MEDIUM-R2-01]`)
     for sk_id in receipt.skipped_ancestors:
         trusted_urls = _resolve_trusted_skipped_endpoints(
-            embedded_token, sk_id, directory_client=directory_client
+            embedded_token,
+            sk_id,
+            directory_client=directory_client,
+            local_trust_domain=ancestor_identity.trust_domain,
         )
         if not trusted_urls:
             raise ResilienceError(

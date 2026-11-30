@@ -1088,15 +1088,34 @@ class RevocationReplicaClient:
     ) -> int:
         events_list = list(raw_events)
         now_wall = time.time()
-        # Keyed strictly on `svid_tok` (verified against wall-clock `now_wall`, fixing 0% cache hit bug!)
-        verified_jwk_cache: Dict[str, Tuple[str, str, Dict[str, Any], float]] = {}
+        svid_skew = float(
+            getattr(
+                self.trust_resolver,
+                "clock_skew",
+                getattr(self.trust_resolver, "_clock_skew", 5.0),
+            )
+        )
+        # Keyed on `svid_tok` -> `(signer_td, signer_jkt, svc_jwk, svid_iat, svid_exp)`;
+        # temporal validity (`iat - skew <= verify_at < exp + skew`) is ALWAYS checked on cache hits!
+        verified_jwk_cache: Dict[str, Tuple[str, str, Dict[str, Any], float, float]] = {}
 
-        def _resolve_signer(svid_tok: str) -> Tuple[str, str, Dict[str, Any], float]:
+        def _resolve_signer(
+            svid_tok: str, verify_at: float
+        ) -> Tuple[str, str, Dict[str, Any], float, float]:
             cached = verified_jwk_cache.get(svid_tok)
             if cached is not None:
+                _, _, _, c_iat, c_exp = cached
+                if c_iat > (verify_at + svid_skew):
+                    raise RevocationError(
+                        "Revocation service SVID verification failed: Workload SVID iat is in the future"
+                    )
+                if c_exp <= (verify_at - svid_skew):
+                    raise RevocationError(
+                        "Revocation service SVID verification failed: Workload SVID has expired"
+                    )
                 return cached
             try:
-                claims = self.trust_resolver.verify_workload_svid(svid_tok, now=now_wall)
+                claims = self.trust_resolver.verify_workload_svid(svid_tok, now=verify_at)
             except IdentityError as exc:
                 raise RevocationError(
                     f"Revocation service SVID verification failed: {exc}"
@@ -1106,13 +1125,21 @@ class RevocationReplicaClient:
                 raise RevocationError(
                     f"Unauthorized revocation signer path {sp.path!r} (allowed: {sorted(self.allowed_service_paths)!r})"
                 )
-            svid_iat = float(claims.get("iat", 0.0))
-            res = (sp.trust_domain, str(claims["cnf"]["jkt"]), claims["cnf"]["jwk"], svid_iat)
+            svid_iat = float(claims["iat"])
+            svid_exp = float(claims["exp"])
+            res = (
+                sp.trust_domain,
+                str(claims["cnf"]["jkt"]),
+                claims["cnf"]["jwk"],
+                svid_iat,
+                svid_exp,
+            )
             verified_jwk_cache[svid_tok] = res
             return res
 
+        top_service_td: Optional[str] = None
         if service_svid:
-            _resolve_signer(service_svid)
+            top_service_td, _, _, _, _ = _resolve_signer(service_svid, now_wall)
             self.last_service_svid = service_svid
 
         if not events_list:
@@ -1137,14 +1164,28 @@ class RevocationReplicaClient:
                 )
             if ev.timestamp > (now_wall + 30.0):
                 raise RevocationError("RevocationEvent timestamp is in the future")
-            signer_td, signer_jkt, svc_jwk, svid_iat = _resolve_signer(ev_svid)
-            if svid_iat > 0.0 and ev.timestamp < (svid_iat - 30.0):
+            signer_td, signer_jkt, svc_jwk, svid_iat, svid_exp = _resolve_signer(
+                ev_svid, ev.timestamp
+            )
+            if svid_iat > 0.0 and ev.timestamp < (svid_iat - svid_skew):
                 raise RevocationError(
                     f"Backdated RevocationEvent timestamp {ev.timestamp:.3f} precedes SVID iat {svid_iat:.3f}"
+                )
+            if ev.timestamp >= (svid_exp + svid_skew):
+                raise RevocationError(
+                    f"Post-expiry RevocationEvent timestamp {ev.timestamp:.3f} exceeds SVID exp {svid_exp:.3f}"
                 )
             if ev.origin_version is not None and ev.trust_domain != signer_td:
                 raise RevocationError(
                     f"Federated RevocationEvent signer domain {signer_td!r} != {ev.trust_domain!r}"
+                )
+            if (
+                ev.origin_version is None
+                and top_service_td is not None
+                and signer_td != top_service_td
+            ):
+                raise RevocationError(
+                    f"Local RevocationEvent signer domain {signer_td!r} != service domain {top_service_td!r}"
                 )
             prev_signer_ts = staged_signer_ts.get(signer_jkt, 0.0)
             if prev_signer_ts > 0.0 and ev.timestamp < (prev_signer_ts - 5.0):

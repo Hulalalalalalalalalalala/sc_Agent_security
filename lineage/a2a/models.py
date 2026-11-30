@@ -23,6 +23,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
+from lineage.common.locators import resolve_preferred_card_origins
+
 A2A_PROTOCOL_VERSION = "1.0"
 
 

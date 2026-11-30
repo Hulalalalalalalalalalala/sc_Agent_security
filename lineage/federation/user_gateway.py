@@ -12,9 +12,10 @@ without adding any peer assistant ServiceAccount (`assistant-bob`, etc.) to `AUT
 
 from __future__ import annotations
 
+import os
 import threading
 import time
-from typing import Any, Callable, Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -24,6 +25,7 @@ from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
 from lineage.common.locators import (
     DEFAULT_ALLOWED_LOCATOR_CIDRS,
     LocatorError,
+    derive_k8s_cluster_local_https_origin,
     validate_locator_host,
 )
 from lineage.common.mtls import WorkloadMTLSBundle
@@ -451,29 +453,63 @@ class DomainUserGatewayService:
                 )
                 target_spiffe = str(body["first_hop_spiffe_id"])
 
-            full_url = f"{target_endpoint}{target_path}"
-            dpop = create_dpop_proof(self.identity, "POST", full_url, compact_tok)
-            verify_kw: Any = (
-                self.mtls_bundle.verify_for_target(
-                    target_url=full_url, expected_spiffe_id=target_spiffe
+            candidate_endpoints: List[str] = []
+            if (
+                self.mtls_bundle is not None
+                and os.environ.get("KUBERNETES_SERVICE_HOST", "").strip()
+                and target_endpoint.lower().startswith("https://")
+            ):
+                k8s_orig = derive_k8s_cluster_local_https_origin(
+                    target_spiffe,
+                    expected_trust_domain=self.trust_domain,
+                    port=8443,
                 )
-                if self.mtls_bundle is not None
-                else True
-            )
+                if k8s_orig and k8s_orig != target_endpoint:
+                    candidate_endpoints.append(k8s_orig)
+            candidate_endpoints.append(target_endpoint)
+
             req_timeout = min(max(float(body.get("timeout", 90.0)), 1.0), 180.0)
-            with httpx.Client(
-                verify=verify_kw,
-                timeout=req_timeout,
-                follow_redirects=False,
-                trust_env=False,
-            ) as client:
-                r_up = client.post(
-                    full_url,
-                    json=dict(body.get("payload") or {}),
-                    headers={
-                        "Authorization": f"DPoP {compact_tok}",
-                        "DPoP": dpop,
-                    },
+            r_up: Optional[httpx.Response] = None
+            last_gw_exc: Optional[Exception] = None
+            for idx_ep, ep_base in enumerate(candidate_endpoints):
+                full_url = f"{ep_base}{target_path}"
+                dpop = create_dpop_proof(self.identity, "POST", full_url, compact_tok)
+                verify_kw: Any = (
+                    self.mtls_bundle.verify_for_target(
+                        target_url=full_url, expected_spiffe_id=target_spiffe
+                    )
+                    if self.mtls_bundle is not None
+                    else True
+                )
+                eff_to_gw = (
+                    httpx.Timeout(connect=2.5, read=req_timeout, write=10.0, pool=5.0)
+                    if idx_ep + 1 < len(candidate_endpoints)
+                    else req_timeout
+                )
+                try:
+                    with httpx.Client(
+                        verify=verify_kw,
+                        timeout=eff_to_gw,
+                        follow_redirects=False,
+                        trust_env=False,
+                    ) as client:
+                        r_up = client.post(
+                            full_url,
+                            json=dict(body.get("payload") or {}),
+                            headers={
+                                "Authorization": f"DPoP {compact_tok}",
+                                "DPoP": dpop,
+                            },
+                        )
+                    break
+                except httpx.HTTPError as exc:
+                    last_gw_exc = exc
+                    continue
+            if r_up is None:
+                return (
+                    502,
+                    {"error": "upstream_transport_error", "detail": str(last_gw_exc)},
+                    {},
                 )
             try:
                 up_json = r_up.json()

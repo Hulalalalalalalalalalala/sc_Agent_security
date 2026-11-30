@@ -1,5 +1,6 @@
 """Signed A2A v1.0 AgentCard specification and HTTP Agent Directory Service."""
 
+from lineage.common.locators import resolve_preferred_card_origins
 from lineage.registry.agent_card import (
     AgentCard,
     AgentCardError,
@@ -18,4 +19,5 @@ __all__ = [
     "AgentDirectoryService",
     "AgentSkill",
     "AgentStatus",
+    "resolve_preferred_card_origins",
 ]

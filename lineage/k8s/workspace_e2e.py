@@ -21,6 +21,7 @@ import httpx
 from lineage.a2a import Message, TaskState
 from lineage.audit import DistributedAuditor, build_audit_query_headers
 from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
+from lineage.common.locators import resolve_preferred_card_origins
 from lineage.protocol import PermissionLattice, TaskCheckpoint, compute_branch_idempotency_key
 from lineage.registry import AgentCard, AgentStatus
 
@@ -371,17 +372,19 @@ def run_ws_scenario_3_expiry_checkpoint_continuation(
         param_whitelist={"project_code": ["PRJ-CONT"]},
         max_calls=10,
     )
+    s3_short_ttl = float(os.environ.get("LCT_WS_S3_SHORT_TTL", "22.0"))
+    s3_wait_expiry = s3_short_ttl + 7.0
     tok_short, _ = gw.mint_root_for_user(
         task_id=tid,
         sub="user:alice@org-alpha.io",
         permissions=init_perms,
         target_card=alice_card,
         hop_segment="AssistantAlice",
-        ttl_seconds=12.0,
+        ttl_seconds=s3_short_ttl,
         user_oidc_token=alice_jwt,
     )
 
-    # Phase 1 (`$280.0`) succeeds; wait `18.0s` (> 12.0s TTL + 5.0s clock skew) so task auth expires while SVID stays valid!
+    # Phase 1 (`$280.0`) succeeds; wait `ttl_seconds + 7.0s` (> TTL + 5.0s clock skew) so task auth expires while SVID stays valid!
     r_p1 = gw.post_lct_mtls(
         alice_card.endpoint,
         tok_short,
@@ -391,7 +394,7 @@ def run_ws_scenario_3_expiry_checkpoint_continuation(
             "original_max_amount": 600.0,
             "original_max_calls": 10,
             "phase1_amount_usd": 280.0,
-            "wait_for_expiry_sec": 18.0,
+            "wait_for_expiry_sec": s3_wait_expiry,
         },
         expected_spiffe_id=alice_card.spiffe_id,
     )
@@ -561,7 +564,7 @@ def run_ws_scenario_4a_post_commit_idempotent_failover(
         user_oidc_token=alice_jwt,
     )
     r_idem_conflict = gw.post_lct_mtls(
-        vault_mcp_card.candidate_origins()[0],
+        resolve_preferred_card_origins(vault_mcp_card, gw.identity.trust_domain)[0],
         tok_conflict,
         {
             "jsonrpc": "2.0",
@@ -970,7 +973,7 @@ def run_ws_scenario_5_degradation_compare_and_audit(
     }
 
     # 5C. Verify `/v1/audit/local` auth & replay guards (`401` missing auth, `403` replay) + `DistributedAuditor`
-    audit_url_alice = f"{alice_card.candidate_origins()[0].rstrip('/')}/v1/audit/local?task_id={tid_deg}"
+    audit_url_alice = f"{resolve_preferred_card_origins(alice_card, gw.identity.trust_domain)[0].rstrip('/')}/v1/audit/local?task_id={tid_deg}"
     with httpx.Client(
         verify=gw.mtls_bundle.verify_for_target(
             target_url=audit_url_alice,
@@ -2051,7 +2054,7 @@ def run_ws_scenario_11_symmetric_beta_entry_and_token_theft(
     stolen_bob_tok = str(r_mint_stolen.json()["compact_token"])
 
     r_thief_vault = gw.post_lct_mtls(
-        vault_mcp_card.candidate_origins()[0],
+        resolve_preferred_card_origins(vault_mcp_card, gw.identity.trust_domain)[0],
         stolen_bob_tok,
         {
             "jsonrpc": "2.0",
@@ -2068,7 +2071,7 @@ def run_ws_scenario_11_symmetric_beta_entry_and_token_theft(
     assert r_thief_vault.status_code == 403, (r_thief_vault.status_code, r_thief_vault.text)
 
     r_thief_alpha = gw.post_lct_mtls(
-        alice_card.candidate_origins()[0],
+        resolve_preferred_card_origins(alice_card, gw.identity.trust_domain)[0],
         stolen_bob_tok,
         {"private_tool": "gateway_config_read"},
         path="/a2a/task",
@@ -2087,7 +2090,7 @@ def run_ws_scenario_11_symmetric_beta_entry_and_token_theft(
         user_oidc_token=alice_jwt,
     )
     r_snoop = gw.post_lct_mtls(
-        vault_mcp_card.candidate_origins()[0],
+        resolve_preferred_card_origins(vault_mcp_card, gw.identity.trust_domain)[0],
         tok_alice_q,
         {
             "jsonrpc": "2.0",

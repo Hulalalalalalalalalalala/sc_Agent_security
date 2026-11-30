@@ -49,6 +49,10 @@ from lineage.common.http_utils import (
     SSEResponse,
     validate_origin_form_target,
 )
+from lineage.common.locators import (
+    derive_k8s_cluster_local_https_origin,
+    resolve_preferred_card_origins,
+)
 from lineage.common.mtls import MTLSError, WorkloadMTLSBundle
 from lineage.identity.spiffe import IdentityError, SpiffeId, WorkloadIdentity
 from lineage.identity.trust_bundle import TrustBundleResolver
@@ -280,6 +284,7 @@ class LineageSidecar:
         authorized_auditors: Iterable[str] = (),
         local_ca_url: Optional[str] = None,
         sa_token_path: Optional[str] = None,
+        local_oauth_sts_url: Optional[str] = None,
     ) -> None:
         norm_dm = (delegation_mode or "lct").strip().lower()
         if norm_dm not in ("lct", "dual", "oauth_centralized", "oauth_federated"):
@@ -290,6 +295,20 @@ class LineageSidecar:
         self.oauth_exchange_client = oauth_exchange_client
         self._oauth_central_sts_origins_provider = oauth_central_sts_origins_provider
         self._oauth_domain_sts_origins_provider = oauth_domain_sts_origins_provider
+        self._explicit_local_oauth_sts = bool(
+            local_oauth_sts_url and str(local_oauth_sts_url).strip()
+        )
+        self._local_oauth_sts_url: Optional[str] = (
+            str(
+                local_oauth_sts_url
+                or os.environ.get("LOCAL_OAUTH_STS_URL")
+                or os.environ.get("LOCAL_STS_URL")
+                or ""
+            )
+            .strip()
+            .rstrip("/")
+            or None
+        )
         self.resource_owner_sub = (
             str(resource_owner_sub).strip() if resource_owner_sub and str(resource_owner_sub).strip() else None
         )
@@ -408,6 +427,7 @@ class LineageSidecar:
                 else None
             ),
         )
+        self._configured_extra_origins: Tuple[str, ...] = ()
         # Outbound proxy ALWAYS binds strictly to 127.0.0.1 loopback (Pod-local only)
         self._outbound_http = ManagedHTTPService(
             service_name=f"sidecar-out-{identity.parsed_spiffe.default_hop_segment}",
@@ -415,9 +435,85 @@ class LineageSidecar:
             host="127.0.0.1",
             port=outbound_port,
         )
+        if inbound_port > 0 or self.public_origin is not None:
+            self._sync_inbound_origins()
+
+    def _cluster_local_inbound_origins(self) -> Tuple[str, ...]:
+        """Return canonical `https://<sa>.<ns>.svc[.cluster.local]:<port>` inbound origins when TLS is enabled."""
+        if self._inbound_http._scheme != "https":
+            return ()
+        eff_port = 0
+        if self._inbound_http._server is not None:
+            eff_port = self._inbound_http.port
+        elif self._inbound_http._requested_port > 0:
+            eff_port = self._inbound_http._requested_port
+        elif self.public_origin:
+            eff_port = urlsplit(self.public_origin).port or 8443
+        if eff_port <= 0:
+            return ()
+        k8s_full = derive_k8s_cluster_local_https_origin(
+            self.identity.spiffe_id,
+            expected_trust_domain=self.identity.trust_domain,
+            port=eff_port,
+        )
+        if not k8s_full:
+            return ()
+        sp_k = urlsplit(k8s_full)
+        host_short = (sp_k.hostname or "").removesuffix(".cluster.local")
+        k8s_svc = (
+            f"https://{host_short}"
+            if eff_port == 443
+            else f"https://{host_short}:{eff_port}"
+        )
+        out: List[str] = [k8s_full, k8s_svc]
+        if self.public_origin is None and self._inbound_http._host in (
+            "127.0.0.1",
+            "localhost",
+            "0.0.0.0",
+            "::1",
+        ):
+            out.append(f"https://127.0.0.1:{eff_port}")
+            out.append(f"https://localhost:{eff_port}")
+        return tuple(dict.fromkeys(out))
+
+    def _sync_inbound_origins(self) -> None:
+        merged: List[str] = []
+        for orig in (*self._configured_extra_origins, *self._cluster_local_inbound_origins()):
+            if orig and orig != self.public_origin and orig not in merged:
+                merged.append(orig)
+        self._inbound_http.set_public_origins(self.public_origin, merged)
+
+    def _prefer_cluster_local_explicit_url(
+        self, validated_url: str, target_spiffe_id: Optional[str]
+    ) -> List[str]:
+        """When inside K8s, prepend `https://<sa>.<ns>.svc.cluster.local:8443<path>` ahead of an external LAN URL."""
+        if not target_spiffe_id or not os.environ.get("KUBERNETES_SERVICE_HOST", "").strip():
+            return [validated_url]
+        sp = urlsplit(validated_url)
+        host_l = (sp.hostname or "").lower()
+        if (
+            sp.scheme.lower() != "https"
+            or not host_l
+            or host_l in ("127.0.0.1", "localhost", "::1")
+            or host_l.endswith((".svc.cluster.local", ".svc"))
+        ):
+            return [validated_url]
+        k8s_orig = derive_k8s_cluster_local_https_origin(
+            target_spiffe_id,
+            expected_trust_domain=self.identity.trust_domain,
+            port=8443,
+        )
+        if not k8s_orig:
+            return [validated_url]
+        k8s_url = _validate_outbound_target_url(
+            f"{k8s_orig}{sp.path or '/'}" + (f"?{sp.query}" if sp.query else ""),
+            expected_origin=k8s_orig,
+        )
+        return [k8s_url, validated_url] if k8s_url != validated_url else [validated_url]
 
     def start(self) -> Tuple[str, str]:
         self._inbound_http.start()
+        self._sync_inbound_origins()
         out_url = self._outbound_http.start()
         return self.inbound_url, out_url
 
@@ -452,7 +548,8 @@ class LineageSidecar:
             if o
         )
         self.public_origin = clean_primary
-        self._inbound_http.set_public_origins(clean_primary, clean_extras)
+        self._configured_extra_origins = clean_extras
+        self._sync_inbound_origins()
 
     def set_agent_card(self, card: AgentCard) -> None:
         self.agent_card = card
@@ -1519,15 +1616,70 @@ class LineageSidecar:
         self, delegation_mode: str, target_trust_domain: Optional[str] = None
     ) -> List[str]:
         if delegation_mode == "oauth_centralized":
-            if self._oauth_central_sts_origins_provider is not None:
-                return [str(x) for x in self._oauth_central_sts_origins_provider() if str(x).strip()]
-            return []
-        eff_td = (target_trust_domain or self.identity.trust_domain).strip().lower()
-        if self._oauth_domain_sts_origins_provider is not None:
-            return [str(x) for x in self._oauth_domain_sts_origins_provider(eff_td) if str(x).strip()]
-        if self._oauth_central_sts_origins_provider is not None and eff_td == "org-alpha.io":
-            return [str(x) for x in self._oauth_central_sts_origins_provider() if str(x).strip()]
-        return []
+            sts_td = "org-alpha.io"
+            raw_origins = (
+                [str(x).strip() for x in self._oauth_central_sts_origins_provider() if str(x).strip()]
+                if self._oauth_central_sts_origins_provider is not None
+                else []
+            )
+        else:
+            sts_td = (target_trust_domain or self.identity.trust_domain).strip().lower()
+            if self._oauth_domain_sts_origins_provider is not None:
+                raw_origins = [
+                    str(x).strip()
+                    for x in self._oauth_domain_sts_origins_provider(sts_td)
+                    if str(x).strip()
+                ]
+            elif self._oauth_central_sts_origins_provider is not None and sts_td == "org-alpha.io":
+                raw_origins = [
+                    str(x).strip()
+                    for x in self._oauth_central_sts_origins_provider()
+                    if str(x).strip()
+                ]
+            else:
+                raw_origins = []
+
+        in_k8s = bool(os.environ.get("KUBERNETES_SERVICE_HOST", "").strip())
+        eff_local_sts = self._local_oauth_sts_url or (
+            (os.environ.get("LOCAL_OAUTH_STS_URL") or os.environ.get("LOCAL_STS_URL") or "")
+            .strip()
+            .rstrip("/")
+            or None
+        )
+        if (
+            sts_td == self.identity.trust_domain.lower()
+            and eff_local_sts
+            and (in_k8s or self._explicit_local_oauth_sts)
+        ):
+            ext_netloc = ""
+            for orig in raw_origins:
+                base_orig = orig.split("#host=", 1)[0].rstrip("/")
+                sp_o = urlsplit(base_orig)
+                host_o = (sp_o.hostname or "").lower()
+                if "#host=" in orig:
+                    ext_netloc = orig.split("#host=", 1)[1].strip()
+                    if ext_netloc:
+                        break
+                elif host_o and not host_o.endswith((".svc.cluster.local", ".svc")):
+                    ext_netloc = sp_o.netloc
+                    if ext_netloc:
+                        break
+            preferred_local = (
+                f"{eff_local_sts}#host={ext_netloc}"
+                if (ext_netloc and "#host=" not in eff_local_sts)
+                else eff_local_sts
+            )
+            ordered: List[str] = [preferred_local]
+            for orig in raw_origins:
+                norm_o = orig.rstrip("/")
+                if norm_o in ordered:
+                    continue
+                if norm_o == eff_local_sts and preferred_local.startswith(f"{eff_local_sts}#host="):
+                    continue
+                ordered.append(orig)
+            return ordered
+
+        return raw_origins
 
     def _handle_inbound_oauth_request(
         self,
@@ -1789,7 +1941,9 @@ class LineageSidecar:
             )
             candidate_urls: List[str] = []
             if raw_target_url:
-                candidate_urls = [_validate_outbound_target_url(raw_target_url)]
+                candidate_urls = self._prefer_cluster_local_explicit_url(
+                    _validate_outbound_target_url(raw_target_url), eff_spiffe_id
+                )
             elif self.directory_client is not None and (req_skill or eff_spiffe_id):
                 mcp_path = str(body.get("mcp_path") or "/mcp").strip() or "/mcp"
                 tool_card: Optional[AgentCard] = None
@@ -1805,13 +1959,8 @@ class LineageSidecar:
                     return 404, {"error": "mcp_tool_server_not_found", "required_skill": req_skill}, {}
                 eff_spiffe_id = tool_card.spiffe_id
                 eff_trust_domain = tool_card.trust_domain
-                same_td_oauth = (
-                    bool(eff_trust_domain)
-                    and eff_trust_domain.lower() == self.identity.trust_domain.lower()
-                )
-                ordered_oauth_origins = sorted(
-                    tool_card.candidate_origins(),
-                    key=lambda o: 0 if (same_td_oauth and ".svc.cluster.local" in o.lower()) else 1,
+                ordered_oauth_origins = resolve_preferred_card_origins(
+                    tool_card, self.identity.trust_domain
                 )
                 for orig in ordered_oauth_origins:
                     candidate_urls.append(
@@ -1916,7 +2065,9 @@ class LineageSidecar:
             if "delegate_spiffe_id" in body and "target_url" in body:
                 delegate_spiffe_id = str(body["delegate_spiffe_id"])
                 delegate_td = SpiffeId.parse(delegate_spiffe_id).trust_domain
-                del_candidate_urls = [_validate_outbound_target_url(body["target_url"])]
+                del_candidate_urls = self._prefer_cluster_local_explicit_url(
+                    _validate_outbound_target_url(body["target_url"]), delegate_spiffe_id
+                )
             elif "required_skill" in body and self.directory_client is not None:
                 cards = self.directory_client.discover(
                     skill=str(body["required_skill"]),
@@ -1927,7 +2078,7 @@ class LineageSidecar:
                 chosen = cards[0]
                 delegate_spiffe_id = chosen.spiffe_id
                 delegate_td = chosen.trust_domain
-                for orig in chosen.candidate_origins():
+                for orig in resolve_preferred_card_origins(chosen, self.identity.trust_domain):
                     del_candidate_urls.append(
                         _validate_outbound_target_url(f"{orig.rstrip('/')}{task_path}", expected_origin=orig)
                     )
@@ -2016,7 +2167,9 @@ class LineageSidecar:
                             total_sts_exchanges += 1
                             total_sts_rtt_ms = round(total_sts_rtt_ms + ex_b.rtt_ms, 2)
                             backup_to = max(timeout_del * 20.0, 35.0)
-                            for b_orig in b_card.candidate_origins():
+                            for b_orig in resolve_preferred_card_origins(
+                                b_card, self.identity.trust_domain
+                            ):
                                 attempt_targets.append(
                                     (
                                         _validate_outbound_target_url(f"{b_orig.rstrip('/')}{task_path}", expected_origin=b_orig),
@@ -2648,7 +2801,9 @@ class LineageSidecar:
                 {
                     "agent_card": resolved_card.to_dict(),
                     "spiffe_id": resolved_card.spiffe_id,
-                    "candidate_origins": resolved_card.candidate_origins(),
+                    "candidate_origins": resolve_preferred_card_origins(
+                        resolved_card, self.identity.trust_domain
+                    ),
                 },
                 {},
             )
@@ -2942,7 +3097,9 @@ class LineageSidecar:
                 _validate_outbound_target_url(
                     f"{orig.rstrip('/')}/a2a/task", expected_origin=orig
                 )
-                for orig in peer_card.candidate_origins()
+                for orig in resolve_preferred_card_origins(
+                    peer_card, self.identity.trust_domain
+                )
             ]
             if not hs_urls:
                 return 502, {"error": "peer_has_no_valid_locators"}, {}
@@ -3323,7 +3480,9 @@ class LineageSidecar:
             )
             candidate_urls: List[str] = []
             if raw_target_url:
-                candidate_urls = [_validate_outbound_target_url(raw_target_url)]
+                candidate_urls = self._prefer_cluster_local_explicit_url(
+                    _validate_outbound_target_url(raw_target_url), eff_spiffe_id
+                )
             elif self.directory_client is not None and (req_skill or eff_spiffe_id):
                 mcp_path = str(body.get("mcp_path") or "/mcp").strip() or "/mcp"
                 tool_card: Optional[AgentCard] = None
@@ -3361,13 +3520,8 @@ class LineageSidecar:
                     )
                 eff_spiffe_id = tool_card.spiffe_id
                 eff_trust_domain = tool_card.trust_domain
-                same_td_lct = (
-                    bool(eff_trust_domain)
-                    and eff_trust_domain.lower() == self.identity.trust_domain.lower()
-                )
-                ordered_lct_origins = sorted(
-                    tool_card.candidate_origins(),
-                    key=lambda o: 0 if (same_td_lct and ".svc.cluster.local" in o.lower()) else 1,
+                ordered_lct_origins = resolve_preferred_card_origins(
+                    tool_card, self.identity.trust_domain
                 )
                 for orig in ordered_lct_origins:
                     candidate_urls.append(
@@ -3735,7 +3889,9 @@ class LineageSidecar:
             ):
                 delegate_spiffe_id = str(body["delegate_spiffe_id"])
                 delegate_jkt = str(body["delegate_jkt"])
-                del_candidate_urls = [_validate_outbound_target_url(body["target_url"])]
+                del_candidate_urls = self._prefer_cluster_local_explicit_url(
+                    _validate_outbound_target_url(body["target_url"]), delegate_spiffe_id
+                )
             elif self.directory_client is not None and (
                 body.get("delegate_spiffe_id") or body.get("required_skill")
             ):
@@ -3771,7 +3927,9 @@ class LineageSidecar:
                     )
                 delegate_spiffe_id = chosen.spiffe_id
                 delegate_jkt = chosen.jkt
-                for orig in chosen.candidate_origins():
+                for orig in resolve_preferred_card_origins(
+                    chosen, self.identity.trust_domain
+                ):
                     del_candidate_urls.append(
                         _validate_outbound_target_url(
                             f"{orig.rstrip('/')}{task_path}",

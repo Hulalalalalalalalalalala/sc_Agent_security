@@ -35,7 +35,11 @@ from lineage.a2a import A2AClient, Message, TaskState
 from lineage.audit import AuditCollectorClient, CausalChainAuditor, build_audit_query_headers
 from lineage.common.crypto import KeyPair, redact_sensitive, sha256_hex
 from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
-from lineage.common.locators import ServiceLocator
+from lineage.common.locators import (
+    ServiceLocator,
+    derive_k8s_cluster_local_https_origin,
+    resolve_preferred_card_origins,
+)
 from lineage.common.mtls import WorkloadMTLSBundle, X509DomainAuthority
 from lineage.federation import bootstrap_autonomous_workload, parse_domain_url_map
 from lineage.k8s.bootstrap_services import (
@@ -394,14 +398,15 @@ class GatewaySession:
         return self.resolve_agent_card(skill="travel.orchestrate", only_healthy=True)
 
     def oauth_sts_origins(self, trust_domain: str = "org-alpha.io") -> List[str]:
+        td_clean = (trust_domain or self.identity.trust_domain).strip().lower()
         locs = []
         if self.descriptor_store is not None:
-            locs = list(self.descriptor_store.get_locators(trust_domain, "oauth_sts"))
+            locs = list(self.descriptor_store.get_locators(td_clean, "oauth_sts"))
             if not locs:
                 self.syncer.sync_descriptors_from_seeds_and_peers()
-                locs = list(self.descriptor_store.get_locators(trust_domain, "oauth_sts"))
+                locs = list(self.descriptor_store.get_locators(td_clean, "oauth_sts"))
         origins: List[str] = []
-        if trust_domain == "org-alpha.io" and self.local_sts_url:
+        if td_clean == self.identity.trust_domain.lower() and self.local_sts_url:
             if locs:
                 origins.append(f"{self.local_sts_url}#host={locs[0].host}:{locs[0].port}")
             else:
@@ -563,25 +568,43 @@ class GatewaySession:
             caller_identity=self.identity,
             client_id="lct-gateway",
         )
-        url = f"{card.endpoint.rstrip('/')}{path}"
-        with httpx.Client(
-            verify=self.mtls_bundle.verify_for_target(
-                target_url=url,
-                expected_spiffe_id=card.spiffe_id,
-            ),
-            timeout=timeout,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            resp = client.post(
-                url,
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {ex_hop1.access_token}",
-                    "X-LCT-Delegation-Mode": delegation_mode,
-                    "X-LCT-Task-Id": task_id,
-                },
+        cand_origins = resolve_preferred_card_origins(card, self.identity.trust_domain)
+        resp: Optional[httpx.Response] = None
+        last_exc: Optional[Exception] = None
+        for idx_o, orig in enumerate(cand_origins):
+            url = f"{orig.rstrip('/')}{path}"
+            eff_to = (
+                httpx.Timeout(connect=2.5, read=timeout, write=10.0, pool=5.0)
+                if idx_o + 1 < len(cand_origins)
+                else timeout
             )
+            try:
+                with httpx.Client(
+                    verify=self.mtls_bundle.verify_for_target(
+                        target_url=url,
+                        expected_spiffe_id=card.spiffe_id,
+                    ),
+                    timeout=eff_to,
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client:
+                    resp = client.post(
+                        url,
+                        json=payload,
+                        headers={
+                            "Authorization": f"Bearer {ex_hop1.access_token}",
+                            "X-LCT-Delegation-Mode": delegation_mode,
+                            "X-LCT-Task-Id": task_id,
+                        },
+                    )
+                break
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                continue
+        if resp is None:
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError(f"Card {card.spiffe_id} has no candidate origins")
         return resp, {
             "hop1_sts_endpoint": ex_hop1.sts_endpoint,
             "hop1_sts_rtt_ms": ex_hop1.rtt_ms,
@@ -640,7 +663,7 @@ class GatewaySession:
         self, card: AgentCard, path: str = "/healthz", timeout: float = 5.0
     ) -> httpx.Response:
         last_exc: Optional[Exception] = None
-        for origin in card.candidate_origins():
+        for origin in resolve_preferred_card_origins(card, self.identity.trust_domain):
             try:
                 return self.get_mtls(
                     f"{origin}{path}",
@@ -662,22 +685,52 @@ class GatewaySession:
         expected_spiffe_id: Optional[str] = None,
         timeout: float = 90.0,
     ) -> httpx.Response:
-        url = f"{endpoint_base.rstrip('/')}{path}"
-        dpop = create_dpop_proof(self.identity, "POST", url, compact_token)
-        with httpx.Client(
-            verify=self.mtls_bundle.verify_for_target(
-                target_url=url, expected_spiffe_id=expected_spiffe_id
-            ),
-            timeout=timeout,
-        ) as client:
-            return client.post(
-                url,
-                json=payload,
-                headers={
-                    "Authorization": f"DPoP {compact_token}",
-                    "DPoP": dpop,
-                },
+        clean_base = endpoint_base.rstrip("/")
+        bases: List[str] = []
+        if (
+            expected_spiffe_id
+            and os.environ.get("KUBERNETES_SERVICE_HOST", "").strip()
+            and clean_base.lower().startswith("https://")
+        ):
+            k8s_orig = derive_k8s_cluster_local_https_origin(
+                expected_spiffe_id,
+                expected_trust_domain=self.identity.trust_domain,
+                port=8443,
             )
+            if k8s_orig and k8s_orig != clean_base:
+                bases.append(k8s_orig)
+        bases.append(clean_base)
+
+        last_exc: Optional[Exception] = None
+        for idx_b, base in enumerate(bases):
+            url = f"{base}{path}"
+            dpop = create_dpop_proof(self.identity, "POST", url, compact_token)
+            eff_to = (
+                httpx.Timeout(connect=2.5, read=timeout, write=10.0, pool=5.0)
+                if idx_b + 1 < len(bases)
+                else timeout
+            )
+            try:
+                with httpx.Client(
+                    verify=self.mtls_bundle.verify_for_target(
+                        target_url=url, expected_spiffe_id=expected_spiffe_id
+                    ),
+                    timeout=eff_to,
+                ) as client:
+                    return client.post(
+                        url,
+                        json=payload,
+                        headers={
+                            "Authorization": f"DPoP {compact_token}",
+                            "DPoP": dpop,
+                        },
+                    )
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"Failed to POST LCT mTLS to {clean_base}")
 
 
 def _full_travel_root_permissions(cities: List[str], max_amount: float = 1000.0) -> PermissionLattice:

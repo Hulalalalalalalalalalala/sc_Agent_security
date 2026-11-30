@@ -485,6 +485,10 @@ class LineageToken:
         return self.hops[-1].cnf_jkt if self.hops else self.root.cnf_jkt
 
     @property
+    def leaf(self) -> RootBlock | AttenuationBlock:
+        return self.hops[-1] if self.hops else self.root
+
+    @property
     def leaf_permissions(self) -> PermissionLattice:
         return self.hops[-1].permissions if self.hops else self.root.permissions
 

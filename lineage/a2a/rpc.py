@@ -32,6 +32,7 @@ from lineage.a2a.models import (
     Message,
     Task,
     TaskState,
+    resolve_preferred_card_origins,
 )
 from lineage.common.crypto import CryptoError, strict_json_loads
 from lineage.common.http_utils import HTTPRequestContext, SSEResponse
@@ -647,11 +648,15 @@ class A2AClient:
             if not agent_base_url:
                 agent_base_url = agent_card.endpoint
         self.agent_base_url = (agent_base_url or "").rstrip("/")
+        caller_td = str(getattr(signer, "trust_domain", "") or "")
         self._locator_origins: Tuple[str, ...] = (
             tuple(o.rstrip("/") for o in locator_origins if o)
             if locator_origins is not None
             else (
-                tuple(o.rstrip("/") for o in agent_card.candidate_origins())
+                tuple(
+                    o.rstrip("/")
+                    for o in resolve_preferred_card_origins(agent_card, caller_td)
+                )
                 if agent_card is not None
                 else ()
             )

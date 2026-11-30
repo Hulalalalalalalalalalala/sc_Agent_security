@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import os
 import re
 import ssl
 import time
@@ -27,6 +28,7 @@ from lineage.common.locators import (
     DEFAULT_ALLOWED_LOCATOR_CIDRS,
     LocatorError,
     parse_allowed_locator_cidrs,
+    resolve_preferred_card_origins,
     validate_locator_host,
 )
 from lineage.identity.spiffe import IdentityError, SpiffeId, TrustDomainCA, WorkloadIdentity
@@ -213,7 +215,21 @@ class DistributedAuditor:
         td = str(trust_domain or "").strip().lower()
         if not td:
             return []
+        local_td = str(getattr(self.signer, "trust_domain", "") or "").strip().lower()
+        prefer_k8s_local = bool(
+            td == local_td and os.environ.get("KUBERNETES_SERVICE_HOST", "").strip()
+        )
         urls: List[str] = []
+        if prefer_k8s_local:
+            for cfg_u in self._domain_ca_urls.get(td, ()):
+                norm_cfg = str(cfg_u or "").rstrip("/")
+                if not norm_cfg:
+                    continue
+                if self.mtls_bundle is not None and not norm_cfg.startswith("https://"):
+                    continue
+                host_cfg = (urlsplit(norm_cfg).hostname or "").lower()
+                if _K8S_INTERNAL_DNS_RE.match(host_cfg) and norm_cfg not in urls:
+                    urls.append(norm_cfg)
         if self.descriptor_store is not None:
             desc = self.descriptor_store.get_descriptor(td)
             if desc is not None:
@@ -246,17 +262,26 @@ class DistributedAuditor:
             return list(card_cache[spiffe_id])
         if self.directory_client is None:
             return []
+        local_td = str(getattr(self.signer, "trust_domain", "") or "")
         urls: List[str] = []
         try:
             card = self.directory_client.get_agent(spiffe_id)
             if card is not None:
-                urls = [str(u).rstrip("/") for u in card.candidate_origins() if str(u).strip()]
+                urls = [
+                    str(u).rstrip("/")
+                    for u in resolve_preferred_card_origins(card, local_td)
+                    if str(u).strip()
+                ]
         except Exception:
             pass
         if not urls:
             try:
                 for card in self.directory_client.discover(only_healthy=False):
-                    c_urls = [str(u).rstrip("/") for u in card.candidate_origins() if str(u).strip()]
+                    c_urls = [
+                        str(u).rstrip("/")
+                        for u in resolve_preferred_card_origins(card, local_td)
+                        if str(u).strip()
+                    ]
                     card_cache[card.spiffe_id] = c_urls
                 urls = list(card_cache.get(spiffe_id, ()))
             except Exception:
@@ -571,10 +596,13 @@ class DistributedAuditor:
             _enqueue_workload(sid, 0, required=True)
 
         if discover_all_registered_peers and self.directory_client is not None:
+            local_td_all = str(getattr(self.signer, "trust_domain", "") or "")
             try:
                 for card in self.directory_client.discover(only_healthy=False):
                     card_cache[card.spiffe_id] = [
-                        str(u).rstrip("/") for u in card.candidate_origins() if str(u).strip()
+                        str(u).rstrip("/")
+                        for u in resolve_preferred_card_origins(card, local_td_all)
+                        if str(u).strip()
                     ]
                     _enqueue_workload(card.spiffe_id, 0, required=False)
             except Exception:

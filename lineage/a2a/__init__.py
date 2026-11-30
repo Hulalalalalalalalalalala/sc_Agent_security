@@ -15,6 +15,7 @@ from lineage.a2a.models import (
     Task,
     TaskState,
     TaskStatus,
+    resolve_preferred_card_origins,
 )
 from lineage.a2a.rpc import (
     A2AClient,
@@ -42,4 +43,5 @@ __all__ = [
     "A2ARPCExecutionError",
     "A2AServerEngine",
     "A2AClient",
+    "resolve_preferred_card_origins",
 ]

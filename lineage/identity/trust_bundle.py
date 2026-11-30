@@ -36,6 +36,10 @@ class TrustBundleResolver:
         self._domain_keys: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._domain_versions: Dict[str, int] = {}
 
+    @property
+    def clock_skew(self) -> float:
+        return self._clock_skew
+
     def register_domain_ca(self, ca: TrustDomainCA) -> None:
         """Register public keys from a local TrustDomainCA instance."""
         self.register_bundle(ca.export_public_bundle())

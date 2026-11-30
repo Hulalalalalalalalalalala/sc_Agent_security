@@ -2073,6 +2073,7 @@ def main() -> None:
             allowed_scanner_spiffe_ids=(raw_scanner_spiffes_sc if raw_scanner_spiffes_sc else None),
             local_ca_url=local_ca_url or None,
             sa_token_path=resolve_sa_token_path(),
+            local_oauth_sts_url=local_sts_url_sc or None,
         )
         sidecar.set_public_origins(init_primary_origin, init_extra_origins)
         if registered_card is not None:
