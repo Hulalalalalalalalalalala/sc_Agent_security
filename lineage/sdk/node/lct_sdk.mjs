@@ -174,14 +174,22 @@ export class LCTSidecarClient {
     maxCalls = 6,
     handshakeHopSegment = "ConsentHandshake",
     consentHopSegment = null,
+    timeoutSec = null,
   }) {
+    const isInteractive = !ownerGrantHandle && !ownerOidcToken;
+    const effTimeout =
+      timeoutSec !== null && Number.isFinite(Number(timeoutSec))
+        ? Math.max(5.0, Math.min(Number(timeoutSec), 120.0))
+        : isInteractive
+        ? 75.0
+        : 20.0;
     const body = {
       action: "request_peer_consent",
       request_id: requestId,
       tools,
       max_calls: maxCalls,
       handshake_hop_segment: handshakeHopSegment,
-      timeout: 20.0,
+      timeout: effTimeout,
     };
     if (ownerGrantHandle) body.owner_grant_handle = ownerGrantHandle;
     if (ownerOidcToken) body.owner_oidc_token = ownerOidcToken;
@@ -192,7 +200,7 @@ export class LCTSidecarClient {
     if (allowedTargets) body.allowed_targets = allowedTargets;
     if (paramWhitelist) body.param_whitelist = paramWhitelist;
     if (consentHopSegment) body.consent_hop_segment = consentHopSegment;
-    return this.postProxy(body);
+    return this.postProxy(body, Math.max(35000, Math.round(effTimeout * 1000) + 10000));
   }
 
   callMCPTool(

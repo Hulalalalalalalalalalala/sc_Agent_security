@@ -190,6 +190,7 @@ function classifyLctDecision(httpStatus, upstreamBody) {
   if (httpStatus >= 200 && httpStatus < 300) {
     const dec = String(
       upstreamBody?.upstream_body?.result?.data?.lineage_decision ||
+        upstreamBody?.upstream_body?.result?.data?.authorization_mode ||
         upstreamBody?.upstream_body?.authorization_mode ||
         ""
     );
@@ -422,7 +423,11 @@ export function buildPiCustomTools({
         error: cleanBody?.error || undefined,
         ...(status === 403
           ? {
-              hint: "PERMANENT LCT POLICY DENIAL (403): Requested tool is owner-only and CANNOT be co-authorized. Do NOT retry request_peer_owner_consent for this tool.",
+              hint:
+                cleanBody?.error === "OWNER_CONSENT_DENIED" ||
+                cleanBody?.upstream_body?.error === "OWNER_CONSENT_DENIED"
+                  ? "HUMAN OWNER DENIED CO-AUTHORIZATION (403 OWNER_CONSENT_DENIED). Respect the owner's decision and do NOT retry request_peer_owner_consent."
+                  : "PERMANENT LCT POLICY DENIAL (403): Requested tool is owner-only and CANNOT be co-authorized. Do NOT retry request_peer_owner_consent for this tool.",
             }
           : {}),
       };

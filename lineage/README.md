@@ -159,7 +159,31 @@ bash lineage/scripts/multihost.sh seeds add <GAMMA_IP>:<GAMMA_CA_PORT> --roles p
 
 ---
 
-## 7. Safe GitHub Packaging & Push (`push_to_github.sh`)
+## 7. Zero-Docker Cross-OS Native Runtime & Real Interactive `Pi` Console (Milestone 15)
+
+Run the full 4-domain LCT architecture (`org-platform.io` + `org-alpha.io` + `org-beta.io` + `org-payment.io`) with **ZERO Docker, ZERO WSL2, ZERO Kind, and ZERO Keycloak JVM** natively on **macOS, Windows (native PowerShell), and Linux** (~47 MB platform, ~150–250 MB per domain, `<3s` startup) with a built-in `127.0.0.1` interactive Web Console and live human-in-the-loop Co-Authorization Approval UI:
+
+```bash
+# One-time lightweight setup (macOS / Linux / Windows PowerShell):
+pip install cryptography httpx pyyaml
+(cd lineage/pi_agent && npm ci --omit=dev)
+
+# Instant 4-domain solo demo on 1 laptop (~3s, <260 MB RAM, real Node.js Pi + Bob Approval UI):
+python3 -m lineage.native demo --llm-url http://127.0.0.1:11434/v1 --llm-model qwen2.5:3b
+# -> Open Alice Pi Console (http://127.0.0.1:8888) & Bob Human Approval Console (http://127.0.0.1:8889)
+
+# Or deploy across 4 physical machines (macOS + Windows PowerShell mixed LAN):
+python3 -m lineage.native up --role platform --base-port 30500
+python3 -m lineage.native up --role alpha --with-pi --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
+python  -m lineage.native up --role beta  --interactive-approval --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
+python  -m lineage.native up --role pay   --interactive-approval --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
+```
+
+See [`multihost/NATIVE_MULTIHOST_GUIDE.md`](./multihost/NATIVE_MULTIHOST_GUIDE.md) for Windows PowerShell commands, the **Static vs. Dynamic Separation** reference table, and the 5-minute teacher live interactive demo script.
+
+---
+
+## 8. Safe GitHub Packaging & Push (`push_to_github.sh`)
 
 ```bash
 # Pre-flight verification (0 files > 50 MB, 0 private keys/tokens, .tools/ & src/ excluded)

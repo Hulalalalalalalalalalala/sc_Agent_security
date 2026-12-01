@@ -285,6 +285,10 @@ class LineageSidecar:
         local_ca_url: Optional[str] = None,
         sa_token_path: Optional[str] = None,
         local_oauth_sts_url: Optional[str] = None,
+        consent_approval_callback: Optional[
+            Callable[[Dict[str, Any]], Tuple[bool, str, Optional[str]]]
+        ] = None,
+        allow_interactive_peer_consent: bool = False,
     ) -> None:
         norm_dm = (delegation_mode or "lct").strip().lower()
         if norm_dm not in ("lct", "dual", "oauth_centralized", "oauth_federated"):
@@ -334,6 +338,8 @@ class LineageSidecar:
             )
         self._local_ca_url = (local_ca_url or "").strip().rstrip("/") or None
         self._sa_token_path = (sa_token_path or "").strip() or None
+        self._consent_approval_callback = consent_approval_callback
+        self._allow_interactive_peer_consent = bool(allow_interactive_peer_consent)
         self.identity = identity
         self.trust_resolver = trust_resolver
         self.app_upstream_url = app_upstream_url.rstrip("/")
@@ -526,6 +532,38 @@ class LineageSidecar:
     @property
     def inbound_url(self) -> str:
         return self.public_origin or self._inbound_http.base_url
+
+    def get_recent_audit_events(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return up to `limit` most recent sanitized signed local audit entries."""
+        if self.audit_emitter is None:
+            return []
+        cap = max(1, min(int(limit), 200))
+        entries = self.audit_emitter.local_store.get_all()
+        recent = entries[-cap:] if len(entries) > cap else entries
+        out: List[Dict[str, Any]] = []
+        for entry in recent:
+            ad = redact_sensitive(entry.action_detail or {})
+            err_code = (
+                ad.get("error_code") or ad.get("reason_code")
+                if isinstance(ad, Mapping)
+                else None
+            )
+            out.append(
+                {
+                    "timestamp": entry.timestamp,
+                    "event_type": entry.event_type.value,
+                    "task_id": entry.task_id,
+                    "sub": entry.sub,
+                    "node_spiffe_id": entry.node_spiffe_id,
+                    "lineage_path": entry.lineage_path,
+                    "hop_index": entry.hop_index,
+                    "epoch": entry.epoch,
+                    "decision": entry.decision,
+                    "error_code": err_code,
+                    "action_detail": ad,
+                }
+            )
+        return out
 
     @property
     def outbound_url(self) -> str:
@@ -843,6 +881,10 @@ class LineageSidecar:
         task_id: str,
         requester_sub: str,
         body: Mapping[str, Any],
+        inbound_token: Optional[Any] = None,
+        enforce_inbound_caller_binding: bool = False,
+        inbound_peer_spiffe_id: Optional[str] = None,
+        inbound_peer_jkt: Optional[str] = None,
     ) -> Tuple[int, Any, Dict[str, str]]:
         """Mint an owner co-authorization consent LCT via local domain CA without exposing raw tokens to app."""
         if not self._local_ca_url or not self._sa_token_path or not self.resource_owner_sub:
@@ -852,6 +894,176 @@ class LineageSidecar:
         del_jkt = str(body.get("delegate_jkt") or "").strip()
         if not req_tools or not del_sid or not del_jkt:
             return 400, {"error": "missing_consent_parameters"}, {}
+        user_oidc = str(body.get("user_oidc_token") or body.get("owner_oidc_token") or "").strip()
+
+        inbound_tools: Optional[Set[str]] = None
+        if enforce_inbound_caller_binding:
+            if inbound_token is None:
+                return (
+                    403,
+                    {
+                        "error": "CONSENT_DELEGATE_MISMATCH",
+                        "detail": "Inbound co-authorization consent request requires verified caller LCT",
+                    },
+                    {},
+                )
+            is_depth0_gateway_non_interactive = (
+                isinstance(inbound_token, LineageToken)
+                and inbound_token.holder_spiffe_id == self.identity.spiffe_id
+                and not inbound_token.hops
+                and self._consent_approval_callback is None
+            )
+            if not is_depth0_gateway_non_interactive:
+                if inbound_peer_spiffe_id and del_sid != inbound_peer_spiffe_id:
+                    return (
+                        403,
+                        {
+                            "error": "CONSENT_DELEGATE_MISMATCH",
+                            "detail": (
+                                f"Requested delegate_spiffe_id {del_sid!r} != authenticated "
+                                f"mTLS peer {inbound_peer_spiffe_id!r}"
+                            ),
+                        },
+                        {},
+                    )
+                if inbound_peer_jkt and del_jkt != inbound_peer_jkt:
+                    return (
+                        403,
+                        {
+                            "error": "CONSENT_DELEGATE_MISMATCH",
+                            "detail": "Requested delegate_jkt does not match authenticated mTLS peer certificate key",
+                        },
+                        {},
+                    )
+            if isinstance(inbound_token, LineageToken):
+                if inbound_token.holder_spiffe_id == self.identity.spiffe_id:
+                    if inbound_token.hops:
+                        last_hop = inbound_token.hops[-1]
+                        exp_sid = last_hop.issuer_spiffe_id
+                        exp_jkt = compute_jwk_thumbprint(last_hop.issuer_jwk)
+                        if del_sid != exp_sid or del_jkt != exp_jkt:
+                            return (
+                                403,
+                                {
+                                    "error": "CONSENT_DELEGATE_MISMATCH",
+                                    "detail": (
+                                        f"Requested delegate ({del_sid!r}) does not match "
+                                        f"inbound LCT hop sender ({exp_sid!r})"
+                                    ),
+                                },
+                                {},
+                            )
+                    else:
+                        try:
+                            del_td = SpiffeId.parse(del_sid).trust_domain
+                        except IdentityError as exc:
+                            return (
+                                403,
+                                {
+                                    "error": "CONSENT_DELEGATE_MISMATCH",
+                                    "detail": f"Invalid delegate_spiffe_id: {exc}",
+                                },
+                                {},
+                            )
+                        if del_td != inbound_token.root.issuer_trust_domain:
+                            return (
+                                403,
+                                {
+                                    "error": "CONSENT_DELEGATE_MISMATCH",
+                                    "detail": (
+                                        f"Requested delegate domain ({del_td!r}) != "
+                                        f"RootBlock issuer domain ({inbound_token.root.issuer_trust_domain!r})"
+                                    ),
+                                },
+                                {},
+                            )
+                        if is_depth0_gateway_non_interactive:
+                            if inbound_peer_spiffe_id:
+                                try:
+                                    peer_td = SpiffeId.parse(inbound_peer_spiffe_id).trust_domain
+                                except IdentityError:
+                                    peer_td = ""
+                                if peer_td != del_td:
+                                    return (
+                                        403,
+                                        {
+                                            "error": "CONSENT_DELEGATE_MISMATCH",
+                                            "detail": (
+                                                f"mTLS peer domain ({peer_td!r}) != "
+                                                f"requested delegate domain ({del_td!r})"
+                                            ),
+                                        },
+                                        {},
+                                    )
+                        elif del_jkt != inbound_token.root.sender_jkt:
+                            return (
+                                403,
+                                {
+                                    "error": "CONSENT_DELEGATE_MISMATCH",
+                                    "detail": (
+                                        f"Requested delegate ({del_sid!r}) does not match "
+                                        f"RootBlock sender_jkt ({inbound_token.root.issuer_trust_domain!r})"
+                                    ),
+                                },
+                                {},
+                            )
+                else:
+                    if (
+                        del_sid != inbound_token.holder_spiffe_id
+                        or del_jkt != inbound_token.holder_cnf_jkt
+                    ):
+                        return (
+                            403,
+                            {
+                                "error": "CONSENT_DELEGATE_MISMATCH",
+                                "detail": (
+                                    f"Requested delegate ({del_sid!r}) does not match "
+                                    f"inbound LCT holder ({inbound_token.holder_spiffe_id!r})"
+                                ),
+                            },
+                            {},
+                        )
+                inbound_tools = set(inbound_token.leaf_permissions.tools)
+            elif isinstance(inbound_token, (CoAuthorizedToken, MultiParentToken)):
+                if (
+                    inbound_token.holder_spiffe_id == self.identity.spiffe_id
+                    and inbound_token.signer_spiffe_id != self.identity.spiffe_id
+                ):
+                    exp_sid = inbound_token.signer_spiffe_id
+                    exp_jkt = compute_jwk_thumbprint(inbound_token.signer_jwk)
+                else:
+                    exp_sid = inbound_token.holder_spiffe_id
+                    exp_jkt = inbound_token.holder_cnf_jkt
+                if del_sid != exp_sid or del_jkt != exp_jkt:
+                    return (
+                        403,
+                        {
+                            "error": "CONSENT_DELEGATE_MISMATCH",
+                            "detail": (
+                                f"Requested delegate ({del_sid!r}) does not match "
+                                f"inbound token sender ({exp_sid!r})"
+                            ),
+                        },
+                        {},
+                    )
+                if isinstance(inbound_token, CoAuthorizedToken):
+                    inbound_tools = set(inbound_token.effective_permissions.tools)
+                else:
+                    inbound_tools = (
+                        set().union(*(set(p.leaf_permissions.tools) for p in inbound_token.parents))
+                        if inbound_token.parents
+                        else set()
+                    )
+            else:
+                return (
+                    403,
+                    {
+                        "error": "CONSENT_DELEGATE_MISMATCH",
+                        "detail": "Unsupported inbound token type for co-authorization consent",
+                    },
+                    {},
+                )
+
         if not self._allowed_co_auth_tools or not set(req_tools).issubset(self._allowed_co_auth_tools):
             return (
                 403,
@@ -864,7 +1076,107 @@ class LineageSidecar:
                 },
                 {},
             )
-        user_oidc = str(body.get("user_oidc_token") or body.get("owner_oidc_token") or "").strip()
+        if enforce_inbound_caller_binding and (
+            inbound_tools is None or not set(req_tools).issubset(inbound_tools)
+        ):
+            return (
+                403,
+                {
+                    "error": "LATTICE_PERMISSION_DENIED",
+                    "detail": (
+                        f"Requested consent tools {req_tools!r} exceed inbound caller "
+                        f"delegated lattice {sorted(inbound_tools or ())!r}"
+                    ),
+                },
+                {},
+            )
+        if self._consent_approval_callback is not None:
+            raw_nb_cb = body.get("numeric_bounds")
+            raw_at_cb = body.get("allowed_targets")
+            raw_pw_cb = body.get("param_whitelist")
+            approval_req: Dict[str, Any] = {
+                "task_id": str(task_id),
+                "requester_sub": str(requester_sub),
+                "owner_sub": str(self.resource_owner_sub),
+                "delegate_spiffe_id": del_sid,
+                "delegate_jkt": del_jkt,
+                "requested_tools": list(req_tools),
+                "numeric_bounds": (dict(raw_nb_cb) if isinstance(raw_nb_cb, Mapping) else None),
+                "allowed_targets": (
+                    list(raw_at_cb) if isinstance(raw_at_cb, (list, tuple, set, frozenset)) else None
+                ),
+                "param_whitelist": (dict(raw_pw_cb) if isinstance(raw_pw_cb, Mapping) else None),
+                "max_calls": max(1, min(int(body.get("max_calls", 4)), 8)),
+                "has_caller_oidc": bool(user_oidc),
+            }
+            try:
+                approved, deny_reason, owner_oidc_override = self._consent_approval_callback(
+                    approval_req
+                )
+            except Exception as exc:
+                approved, deny_reason, owner_oidc_override = (
+                    False,
+                    f"Owner consent approval callback error: {exc}",
+                    None,
+                )
+            if not approved:
+                detail_msg = str(deny_reason or "Owner denied co-authorization request").strip()
+                if self.audit_emitter is not None:
+                    if inbound_token is not None:
+                        deny_root_hash = str(inbound_token.root_block_hash)
+                        deny_parent_hash = getattr(inbound_token, "parent_block_hash", None)
+                        deny_cur_hash = str(inbound_token.leaf_block_hash)
+                        deny_path = str(inbound_token.lineage_path)
+                        deny_hop = int(getattr(inbound_token, "depth", 0))
+                        deny_epoch = int(getattr(inbound_token, "current_epoch", 0))
+                    else:
+                        deny_root_hash = sha256_canonical_b64url(
+                            {"task_id": str(task_id), "delegate_spiffe_id": del_sid}
+                        )
+                        deny_parent_hash = None
+                        deny_cur_hash = sha256_canonical_b64url(
+                            {
+                                "event": "owner_consent_deny",
+                                "task_id": str(task_id),
+                                "delegate_spiffe_id": del_sid,
+                                "ts": time.time(),
+                            }
+                        )
+                        deny_path = f"/{task_id}/OwnerConsent"
+                        deny_hop = 0
+                        deny_epoch = 0
+                    self.audit_emitter.emit(
+                        event_type=AuditEventType.AUTHZ_DENIED,
+                        task_id=str(task_id),
+                        sub=str(requester_sub),
+                        lineage_path=deny_path,
+                        hop_index=deny_hop,
+                        epoch=deny_epoch,
+                        root_block_hash=deny_root_hash,
+                        parent_block_hash=deny_parent_hash,
+                        current_block_hash=deny_cur_hash,
+                        decision="DENY",
+                        action_detail={
+                            "action": "owner_co_auth_approval",
+                            "error_code": "OWNER_CONSENT_DENIED",
+                            "reason_code": "OWNER_CONSENT_DENIED",
+                            "requester_sub": str(requester_sub),
+                            "owner_sub": str(self.resource_owner_sub),
+                            "delegate_spiffe_id": del_sid,
+                            "requested_tools": list(req_tools),
+                            "reason": detail_msg,
+                        },
+                    )
+                return (
+                    403,
+                    {
+                        "error": "OWNER_CONSENT_DENIED",
+                        "detail": detail_msg,
+                    },
+                    {},
+                )
+            if owner_oidc_override and str(owner_oidc_override).strip():
+                user_oidc = str(owner_oidc_override).strip()
         if not user_oidc:
             return (
                 401,
@@ -1431,6 +1743,10 @@ class LineageSidecar:
                 task_id=parsed_token.task_id,
                 requester_sub=parsed_token.sub,
                 body=body_json,
+                inbound_token=parsed_token,
+                enforce_inbound_caller_binding=True,
+                inbound_peer_spiffe_id=req.peer_spiffe_id,
+                inbound_peer_jkt=req.peer_jkt,
             )
 
         # Register isolated per-request context & forward to local business server
@@ -2479,6 +2795,7 @@ class LineageSidecar:
                 task_id=act_lc.task_id,
                 requester_sub=act_lc.sub,
                 body=body,
+                inbound_token=act_lc.parsed_token,
             )
 
         if action == "revoke_consent_prefix":
@@ -2965,15 +3282,18 @@ class LineageSidecar:
                         {},
                     )
                 owner_oidc = str(g_entry["owner_oidc_token"])
+            interactive_live_consent = False
             if not owner_oidc:
-                return (
-                    401,
-                    {
-                        "error": "OWNER_CONSENT_PROOF_REQUIRED",
-                        "detail": "owner_grant_handle or owner_oidc_token is mandatory to request peer owner consent",
-                    },
-                    {},
-                )
+                if not self._allow_interactive_peer_consent:
+                    return (
+                        401,
+                        {
+                            "error": "OWNER_CONSENT_PROOF_REQUIRED",
+                            "detail": "owner_grant_handle or owner_oidc_token is mandatory to request peer owner consent",
+                        },
+                        {},
+                    )
+                interactive_live_consent = True
             req_tools_hs = [
                 str(t).strip() for t in (body.get("tools") or ()) if str(t).strip()
             ]
@@ -3009,23 +3329,25 @@ class LineageSidecar:
                 )
 
             # 2. Parse `owner_oidc` & extract home trust domain BEFORE directory/network access (`[HIGH-M11-01]`)
-            try:
-                oidc_home_domain = self._extract_oidc_home_trust_domain(owner_oidc)
-            except Exception as exc:
-                return (
-                    401,
-                    {"error": "INVALID_OWNER_OIDC_TOKEN", "detail": str(exc)},
-                    {},
-                )
-            if not oidc_home_domain:
-                return (
-                    403,
-                    {
-                        "error": "CROSS_DOMAIN_OIDC_EXFILTRATION_BLOCKED",
-                        "detail": "Cannot verify home trust domain from owner_oidc_token claims",
-                    },
-                    {},
-                )
+            oidc_home_domain = ""
+            if not interactive_live_consent:
+                try:
+                    oidc_home_domain = self._extract_oidc_home_trust_domain(owner_oidc)
+                except Exception as exc:
+                    return (
+                        401,
+                        {"error": "INVALID_OWNER_OIDC_TOKEN", "detail": str(exc)},
+                        {},
+                    )
+                if not oidc_home_domain:
+                    return (
+                        403,
+                        {
+                            "error": "CROSS_DOMAIN_OIDC_EXFILTRATION_BLOCKED",
+                            "detail": "Cannot verify home trust domain from owner_oidc_token claims",
+                        },
+                        {},
+                    )
 
             peer_spiffe_q = str(body.get("delegate_spiffe_id") or "").strip()
             peer_skill_q = str(body.get("required_skill") or "").strip()
@@ -3033,7 +3355,7 @@ class LineageSidecar:
                 str(body.get("trust_domain") or body.get("target_trust_domain") or "").strip()
                 or None
             )
-            if peer_td_q and peer_td_q.lower() != oidc_home_domain:
+            if not interactive_live_consent and peer_td_q and peer_td_q.lower() != oidc_home_domain:
                 return (
                     403,
                     {
@@ -3061,7 +3383,7 @@ class LineageSidecar:
             if peer_card is None:
                 return 404, {"error": "no_candidate_for_skill"}, {}
 
-            if peer_card.trust_domain.lower() != oidc_home_domain:
+            if not interactive_live_consent and peer_card.trust_domain.lower() != oidc_home_domain:
                 return (
                     403,
                     {
@@ -3133,9 +3455,10 @@ class LineageSidecar:
                 "tools": req_tools_hs,
                 "delegate_spiffe_id": self.identity.spiffe_id,
                 "delegate_jkt": self.identity.jkt,
-                "user_oidc_token": owner_oidc,
                 "max_calls": max(1, min(int(body.get("max_calls", 6)), 8)),
             }
+            if owner_oidc:
+                hs_payload["user_oidc_token"] = owner_oidc
             if isinstance(body.get("numeric_bounds"), Mapping):
                 hs_payload["numeric_bounds"] = dict(body["numeric_bounds"])
             if isinstance(body.get("allowed_targets"), (list, tuple, set, frozenset)):
@@ -3145,7 +3468,11 @@ class LineageSidecar:
             if body.get("consent_hop_segment"):
                 hs_payload["hop_segment"] = str(body["consent_hop_segment"])
 
-            timeout_hs = _require_finite_timeout(body.get("timeout"), 15.0)
+            timeout_hs = _require_finite_timeout(
+                body.get("timeout"), 75.0 if interactive_live_consent else 15.0
+            )
+            if interactive_live_consent:
+                timeout_hs = min(120.0, max(timeout_hs, 75.0))
             resp_hs: Optional[httpx.Response] = None
             last_hs_exc: Optional[Exception] = None
             for idx_hs, hs_url in enumerate(hs_urls):

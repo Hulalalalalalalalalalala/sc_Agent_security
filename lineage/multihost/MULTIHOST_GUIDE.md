@@ -314,7 +314,11 @@ bash lineage/multihost/deploy-platform.sh --stop
 | **发现平台管理员（Platform Admin，`org-platform.io`）** | 1. 核验并钉扎新域根公钥指纹：<br>`multihost.sh trust add org-gamma.io sha256:<GAMMA_SPKI>:<GAMMA_JWKS> --roles platform`<br>（或 `platform-server --add-trust-anchor org-gamma.io sha256:...`）<br>2. 添加新域只读 CA 种子：<br>`multihost.sh seeds add <GAMMA_IP>:<GAMMA_CA_PORT> --roles platform` | 平台**零业务域私钥、零 SVID/LCT 签发权限**；强制 `peer_spiffe_id == card.spiffe_id` 防跨同侪/跨域覆写；强制同域身份才可隔离本域卡片；SQLite WAL 单调版本号防重放回滚 |
 | **新业务域管理员（New Domain Admin，`org-gamma.io`）** | 1. 部署本域自治 CA 与业务工作负载，传入统一平台参数：<br>`--registry-mode platform --discovery-platform-url https://<PLAT_IP>:30501 --discovery-platform-spiffe-id spiffe://org-platform.io/ns/lineage-platform/sa/discovery-platform --discovery-platform-domain org-platform.io --seed <PLAT_IP>:30500`<br>2. 在本域钉扎 `org-platform.io` 信任锚及拟协作的对端业务域信任锚 | 新域私钥 100% 留在本域内存/Secret；客户端 Sidecar 每次拉取 `AgentCard` 后独立重验目标域 CA 链与卡片 JWS 签名，随后经双向 mTLS 1.3 **点对点直连目标 Agent Sidecar**（平台绝不转发业务流量或 LCT 令牌） |
 
-### 5.6 安全清理（`teardown.sh`）
+### 5.6 零 Docker 跨平台原生运行与交互式 Pi 控制台（macOS + Windows PowerShell，Milestone 15）
+
+若参与演示的笔记本（尤其是 Windows 机器）内存紧张或不想安装 Docker Desktop / WSL2 / Kind，可直接切换至纯 Python + 原生 Node.js 22+ 的 **零 Docker 原生模式（`python -m lineage.native`）**——单机 4 域合设演示仅需 **< 260 MB RAM、~3 秒启动**，并内置绑定 `127.0.0.1` 的实时交互式开源 `Pi` 控制台与跨机人工审批共签 UI（`[Approve]` / `[Deny]`）。完整安装、Windows PowerShell 四机互联命令、动静分离边界表与现场演示脚本见 [`NATIVE_MULTIHOST_GUIDE.md`](./NATIVE_MULTIHOST_GUIDE.md)。
+
+### 5.7 安全清理（`teardown.sh`）
 在每台参与实验的机器上执行以下命令，仅删除本机 `lctmh-*` 集群（若指定 `platform` 或 `all` 同时停止本机原生 `platform_server` 守护进程）并干净停止后台 `locator-agent.py` 守护进程，绝不触碰任何其他 Docker 容器或既有实验环境：
 
 ```bash
