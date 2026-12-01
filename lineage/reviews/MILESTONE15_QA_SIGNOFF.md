@@ -70,3 +70,13 @@ An independent Round-2 code, cryptographic, localhost-console security, cross-OS
 | Go SDK Static & Build Check | `cd lineage/sdk/go && go vet ./... && go build ./...` | **PASS** |
 | Shell Syntax Audit (`9` scripts) | `bash -n lineage/multihost/*.sh lineage/scripts/*.sh` | **`9/9` PASS** |
 | GitHub Pre-Push Secret/Hygiene Scan | `bash lineage/scripts/push_to_github.sh --scope workspace --dry-run` & `--scope lineage-only --dry-run` | **PASS** (`0` leaks) |
+
+---
+
+## 4. Hotfix Addendum — `ManagedHTTPService` `text/html` Console Response (`2026-12-01`)
+
+- **Inspected Files**: [http_utils.py](file:///Users/hulalala/Desktop/A/lineage/common/http_utils.py#L501-L547) and [test_m15_native_cross_os_and_pi_console.py](file:///Users/hulalala/Desktop/A/lineage/tests/test_m15_native_cross_os_and_pi_console.py#L580-L591).
+- **Verified Invariants (`VERDICT: PASS`)**:
+  1. **Single `Content-Type` Header & Raw UTF-8 HTML**: `GET /` on `NativeConsoleServer` emits `headers.get_list("content-type") == ["text/html; charset=utf-8"]` (zero duplicate `Content-Type` headers, since `extra_headers` skips `"content-type"` at [http_utils.py](file:///Users/hulalala/Desktop/A/lineage/common/http_utils.py#L538-L543)) and raw UTF-8 `<!DOCTYPE html>...` (not JSON-quoted).
+  2. **CR/LF Header-Injection Safety**: Codebase-wide audit confirms `override_ctype` (`extra_headers["Content-Type"]`) originates exclusively from the hardcoded server constant `_base_security_headers("text/html; charset=utf-8")` in [console.py](file:///Users/hulalala/Desktop/A/lineage/native/console.py#L54-L63) & [console.py](file:///Users/hulalala/Desktop/A/lineage/native/console.py#L629) with zero external input and zero `\r`/`\n` characters (note as optional defense-in-depth hardening for future milestones: `ManagedHTTPService._send_json` could also strip/reject `\r`/`\n` before `BaseHTTPRequestHandler.send_header`).
+  3. **JSON Endpoint Preservation**: All dict/list/API endpoints (`/healthz`, `/api/state`, `/api/approvals`, LCT Sidecar, CA, STS, Directory, Revocation) continue returning `["application/json; charset=utf-8"]` identically.

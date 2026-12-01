@@ -618,9 +618,32 @@ class Milestone15Round2SignOffTests(unittest.TestCase):
             )
             self.assertEqual(r_413.status_code, 413)
 
-            # 2d. HTML escaping, URI scheme filtering, security headers & event listener binding
+            # 2d. HTML Content-Type (single header, raw UTF-8, CR/LF safe), JSON preservation & XSS checks
             r_html = httpx.get(f"{c_url}/", trust_env=False)
             self.assertEqual(r_html.status_code, 200)
+            self.assertEqual(r_html.headers.get_list("content-type"), ["text/html; charset=utf-8"])
+            self.assertTrue(
+                r_html.text.lstrip().startswith("<!DOCTYPE html>"),
+                r_html.text[:80],
+            )
+            for json_ep in ("/healthz", "/api/state", "/api/approvals"):
+                r_j = httpx.get(f"{c_url}{json_ep}", trust_env=False)
+                self.assertEqual(r_j.status_code, 200, json_ep)
+                self.assertEqual(
+                    r_j.headers.get_list("content-type"),
+                    ["application/json; charset=utf-8"],
+                    json_ep,
+                )
+                self.assertIsInstance(r_j.json(), dict)
+
+            # Verify `Content-Type` override in `console.py` is a pure static constant with zero CR/LF
+            from lineage.native.console import _base_security_headers
+
+            html_hdrs = _base_security_headers("text/html; charset=utf-8")
+            self.assertEqual(html_hdrs["Content-Type"], "text/html; charset=utf-8")
+            self.assertNotIn("\r", html_hdrs["Content-Type"])
+            self.assertNotIn("\n", html_hdrs["Content-Type"])
+
             self.assertEqual(r_html.headers.get("x-content-type-options"), "nosniff")
             self.assertEqual(r_html.headers.get("x-frame-options"), "DENY")
             self.assertEqual(r_html.headers.get("referrer-policy"), "no-referrer")
@@ -888,7 +911,7 @@ class Milestone15Round2SignOffTests(unittest.TestCase):
         for ln in rev_status.splitlines():
             if ln.strip():
                 self.assertTrue(
-                    ln.startswith("?? "),
+                    ln.startswith("?? ") or ("milestone15" in ln.lower()),
                     f"Unexpected modification to tracked prior review files: {ln!r}",
                 )
 

@@ -579,6 +579,14 @@ class TestMilestone15NativeCrossOSAndPiConsole(unittest.TestCase):
             # 1. HTML dashboard + security headers
             r_html = httpx.get(f"{a_url}/", timeout=5.0, trust_env=False)
             self.assertEqual(r_html.status_code, 200)
+            self.assertTrue(
+                r_html.headers["content-type"].startswith("text/html"),
+                r_html.headers.get("content-type"),
+            )
+            self.assertTrue(
+                r_html.text.lstrip().startswith("<!DOCTYPE html>"),
+                r_html.text[:80],
+            )
             self.assertEqual(r_html.headers.get("x-content-type-options"), "nosniff")
             self.assertEqual(r_html.headers.get("x-frame-options"), "DENY")
             self.assertIn("Static Configuration", r_html.text)
@@ -1073,6 +1081,14 @@ Windows IP 配置
 
             r_html = httpx.get(f"{bob_url}/", timeout=5.0, trust_env=False)
             self.assertEqual(r_html.status_code, 200)
+            self.assertTrue(
+                r_html.headers["content-type"].startswith("text/html"),
+                r_html.headers.get("content-type"),
+            )
+            self.assertTrue(
+                r_html.text.lstrip().startswith("<!DOCTYPE html>"),
+                r_html.text[:80],
+            )
             self.assertNotIn("javascript:alert", r_html.text)
             self.assertIn("Safe &lt;&quot;Alice&#x27;&gt;", r_html.text)
             esc_line = r_html.text.split("function esc(s)")[1].split("\n")[0]

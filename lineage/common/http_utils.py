@@ -504,9 +504,22 @@ class ManagedHTTPService:
                     payload: Any,
                     extra_headers: Optional[Mapping[str, str]] = None,
                 ) -> None:
+                    override_ctype: Optional[str] = None
+                    if extra_headers:
+                        for hk, hv in extra_headers.items():
+                            if hk.lower() == "content-type":
+                                override_ctype = hv
+                                break
                     if isinstance(payload, (bytes, bytearray)):
                         raw = bytes(payload)
-                        ctype = "application/octet-stream"
+                        ctype = override_ctype or "application/octet-stream"
+                    elif (
+                        isinstance(payload, str)
+                        and override_ctype
+                        and override_ctype.strip().lower().startswith("text/")
+                    ):
+                        raw = payload.encode("utf-8")
+                        ctype = override_ctype
                     else:
                         raw = json.dumps(
                             payload,
