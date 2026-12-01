@@ -887,6 +887,30 @@ class Milestone15Round2SignOffTests(unittest.TestCase):
             ["172.16.5.9"],
         )
 
+        # Verify Windows Winsock `0.0.0.0 -> 127.0.0.1` normalization preserves external Host rejection
+        from lineage.common.http_utils import ManagedHTTPService, _connectable_host
+
+        self.assertEqual(_connectable_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(_connectable_host("::"), "[::1]")
+        w_svc = ManagedHTTPService(
+            "qa-winsock-host-guard",
+            lambda r: (200, {"ok": True}, {}) if r.validate_host_header()[0] else (403, {"error": "bad_host"}, {}),
+            host="0.0.0.0",
+            port=0,
+        )
+        try:
+            w_u = w_svc.start()
+            self.assertTrue(w_u.startswith("http://127.0.0.1:"), w_u)
+            self.assertEqual(httpx.get(f"{w_u}/", trust_env=False).status_code, 200)
+            self.assertEqual(
+                httpx.get(
+                    f"{w_u}/", headers={"Host": f"evil.example:{w_svc.port}"}, trust_env=False
+                ).status_code,
+                403,
+            )
+        finally:
+            w_svc.stop()
+
         guide_text = (REPO_ROOT / "lineage" / "multihost" / "NATIVE_MULTIHOST_GUIDE.md").read_text(
             encoding="utf-8"
         )

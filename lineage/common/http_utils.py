@@ -107,6 +107,15 @@ class SSEResponse:
 RouteHandler = Callable[["HTTPRequestContext"], Tuple[int, Any, Dict[str, str]]]
 
 
+def _connectable_host(bind_host: str) -> str:
+    """Normalize wildcard bind addresses to connectable loopback (Windows Winsock-safe)."""
+    if bind_host in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    if bind_host in ("::", "[::]"):
+        return "[::1]"
+    return bind_host
+
+
 def _normalize_clean_origin(origin: str) -> str:
     sp_pub = urlsplit(origin.strip())
     if (
@@ -182,11 +191,12 @@ class HTTPRequestContext:
         if self.public_origin:
             sp = urlsplit(self.public_origin)
             return sp.netloc.lower()
+        eff_host = _connectable_host(self.server_host).lower()
         if (self.scheme == "http" and self.server_port == 80) or (
             self.scheme == "https" and self.server_port == 443
         ):
-            return self.server_host.lower()
-        return f"{self.server_host.lower()}:{self.server_port}"
+            return eff_host
+        return f"{eff_host}:{self.server_port}"
 
     @property
     def authoritative_url(self) -> str:
@@ -236,6 +246,7 @@ class HTTPRequestContext:
         else:
             permitted = (
                 self.authoritative_authority,
+                f"127.0.0.1:{self.server_port}",
                 f"localhost:{self.server_port}",
                 *self.allowed_hosts,
             )
@@ -333,7 +344,7 @@ class ManagedHTTPService:
 
     @property
     def base_url(self) -> str:
-        return f"{self._scheme}://{self._host}:{self.port}"
+        return f"{self._scheme}://{_connectable_host(self._host)}:{self.port}"
 
     def start(self) -> str:
         with self._lock:

@@ -115,6 +115,7 @@ class AutonomousDomainCAService:
         allowed_audiences: Optional[Iterable[str]] = None,
         host: str = "0.0.0.0",
         port: int = 8090,
+        federation_host: Optional[str] = None,
         federation_port: Optional[int] = None,
         ca_private_key_pem: Optional[str] = None,
         x509_private_key_pem: Optional[str] = None,
@@ -226,6 +227,7 @@ class AutonomousDomainCAService:
             best_effort_remote=best_effort_audit,
             authorized_auditors=authorized_auditors or (),
         )
+        eff_fed_host = federation_host if federation_host is not None else host
         self.http = ManagedHTTPService(
             service_name=f"domain-ca-{trust_domain}",
             dispatcher=self._dispatch,
@@ -236,7 +238,7 @@ class AutonomousDomainCAService:
             ManagedHTTPService(
                 service_name=f"domain-ca-fed-{trust_domain}",
                 dispatcher=self._dispatch_federation_readonly,
-                host=host,
+                host=eff_fed_host,
                 port=int(federation_port),
             )
             if federation_port is not None
@@ -272,7 +274,7 @@ class AutonomousDomainCAService:
             ManagedHTTPService(
                 service_name=f"domain-ca-audit-{trust_domain}",
                 dispatcher=self._dispatch_audit_mtls,
-                host=host,
+                host=eff_fed_host,
                 port=int(audit_port),
                 ssl_context_provider=(
                     self.audit_mtls_bundle.server_ssl_context_provider(require_client_cert=True)

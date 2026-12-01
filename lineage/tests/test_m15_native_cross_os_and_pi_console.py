@@ -1133,18 +1133,69 @@ Windows IP 配置
             tmp_dir.cleanup()
 
         # Also confirm `_maintenance_loop` background thread automatically renews gateway + revocation
+        # AND verify Windows Winsock wildcard bind (`0.0.0.0`) normalization + internal loopback isolation
+        from lineage.common.http_utils import ManagedHTTPService, _connectable_host
+
+        self.assertEqual(_connectable_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(_connectable_host(""), "127.0.0.1")
+        self.assertEqual(_connectable_host("::"), "[::1]")
+        self.assertEqual(_connectable_host("[::]"), "[::1]")
+        wildcard_svc = ManagedHTTPService(
+            "winsock-wildcard-check",
+            lambda req: (
+                (200, {"ok": True, "url": req.full_url}, {})
+                if req.validate_host_header()[0]
+                else (403, {"error": "bad_host"}, {})
+            ),
+            host="0.0.0.0",
+            port=0,
+        )
+        try:
+            w_url = wildcard_svc.start()
+            self.assertTrue(w_url.startswith("http://127.0.0.1:"), w_url)
+            self.assertNotIn("0.0.0.0", w_url)
+            r_w = httpx.get(f"{w_url}/ping", timeout=3.0, trust_env=False)
+            self.assertEqual(r_w.status_code, 200, r_w.text)
+            self.assertNotIn("0.0.0.0", r_w.json().get("url", ""))
+        finally:
+            wildcard_svc.stop()
+
         tmp_bg = tempfile.TemporaryDirectory(prefix="lct-m15-t5-bg-")
         bg_node = NativeDomainNode(
             role="alpha",
             data_dir=tmp_bg.name,
-            bind_host="127.0.0.1",
+            bind_host="0.0.0.0",
             advertise_ip="127.0.0.1",
             svid_ttl_seconds=30.0,
             start_background_sync=True,
         )
         try:
             bg_node.start()
-            assert bg_node.gateway_identity is not None and bg_node.revocation is not None
+            assert (
+                bg_node.gateway_identity is not None
+                and bg_node.revocation is not None
+                and bg_node.ca is not None
+            )
+            self.assertTrue(bg_node.revocation.base_url.startswith("http://127.0.0.1:"))
+            self.assertTrue(bg_node.ca.base_url.startswith("http://127.0.0.1:"))
+            for u_chk in (
+                bg_node.revocation.base_url,
+                bg_node.ca.base_url,
+                bg_node.revocation.federation_base_url or "",
+                bg_node.ca.federation_base_url or "",
+                bg_node.ca.audit_base_url or "",
+            ):
+                self.assertNotIn("0.0.0.0", u_chk)
+            self.assertEqual(bg_node.revocation._http._host, "127.0.0.1")
+            self.assertEqual(bg_node.ca.http._host, "127.0.0.1")
+            assert (
+                bg_node.revocation._federation_http is not None
+                and bg_node.ca.federation_http is not None
+                and bg_node.ca.audit_http is not None
+            )
+            self.assertEqual(bg_node.revocation._federation_http._host, "0.0.0.0")
+            self.assertEqual(bg_node.ca.federation_http._host, "0.0.0.0")
+            self.assertEqual(bg_node.ca.audit_http._host, "0.0.0.0")
             t_bg = time.time()
             bg_node.gateway_identity.update_svid(
                 bg_node.gateway_identity.workload_svid, t_bg - 20.0, t_bg + 10.0

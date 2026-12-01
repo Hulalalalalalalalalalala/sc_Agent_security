@@ -63,6 +63,7 @@ class RevocationService:
         ssl_context: Optional[ssl.SSLContext] = None,
         peer_cert_verifier: Optional[Callable[[bytes], Tuple[str, str]]] = None,
         client_ssl_context: Optional[ssl.SSLContext] = None,
+        federation_host: Optional[str] = None,
         federation_port: Optional[int] = None,
         federation_ssl_context: Optional[ssl.SSLContext] = None,
         federation_peer_cert_verifier: Optional[Callable[[bytes], Tuple[str, str]]] = None,
@@ -120,7 +121,7 @@ class RevocationService:
             ManagedHTTPService(
                 service_name="revocation-federation",
                 dispatcher=self._dispatch_federation,
-                host=host,
+                host=federation_host if federation_host is not None else host,
                 port=int(federation_port),
                 ssl_context=eff_fed_ssl,
                 ssl_context_provider=eff_fed_provider,
