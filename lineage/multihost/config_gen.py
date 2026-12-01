@@ -2797,11 +2797,11 @@ def render_role_k8s_manifests(
         alpha_consent_policy: Optional[str] = None
         if norm_top == "workspace":
             alpha_consent_entries = [
-                "assistant-alice=user:alice@org-alpha.io:calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats"
+                "assistant-alice=user:alice@org-alpha.io:calendar_free_busy,propose_meeting,gateway_config_read,commit_joint_change,cohort_aggregate_stats"
             ]
             if with_pi_agent:
                 alpha_consent_entries.append(
-                    "pi-assistant-alice=user:alice@org-alpha.io:calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats"
+                    "pi-assistant-alice=user:alice@org-alpha.io:calendar_free_busy,propose_meeting,gateway_config_read,commit_joint_change,cohort_aggregate_stats"
                 )
             alpha_consent_policy = ";".join(alpha_consent_entries)
         docs.extend(
@@ -2841,7 +2841,7 @@ def render_role_k8s_manifests(
                     llm_url=llm_url,
                     llm_model=llm_model,
                     agent_skills="workspace.orchestrate,workspace.alice_private",
-                    supported_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
+                    supported_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
                     agent_priority=10,
                     agent_display_name="Alice Workspace Assistant",
                     enable_fault_injection=enable_fault_injection,
@@ -2850,8 +2850,8 @@ def render_role_k8s_manifests(
                     peer_name="alice",
                     peer_owner_sub="user:alice@org-alpha.io",
                     resource_owner_sub="user:alice@org-alpha.io",
-                    owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
-                    allowed_co_auth_tools="calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats",
+                    owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
+                    allowed_co_auth_tools="calendar_free_busy,propose_meeting,gateway_config_read,commit_joint_change,cohort_aggregate_stats",
                     registry_mode=norm_reg,
                     **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
@@ -2882,7 +2882,7 @@ def render_role_k8s_manifests(
                         llm_url=llm_url,
                         llm_model=pi_llm_model,
                         agent_skills="workspace.pi_orchestrate",
-                        supported_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
+                        supported_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
                         agent_priority=10,
                         agent_display_name="Alice Pi Workspace Assistant (@mariozechner/pi-agent-core)",
                         enable_fault_injection=enable_fault_injection,
@@ -2891,8 +2891,8 @@ def render_role_k8s_manifests(
                         peer_name="alice",
                         peer_owner_sub="user:alice@org-alpha.io",
                         resource_owner_sub="user:alice@org-alpha.io",
-                        owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
-                        allowed_co_auth_tools="calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats",
+                        owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,gateway_config_read,alice_private_roadmap,export_raw_patient_records",
+                        allowed_co_auth_tools="calendar_free_busy,propose_meeting,gateway_config_read,commit_joint_change,cohort_aggregate_stats",
                         registry_mode=norm_reg,
                         **platform_agent_kwargs,
                         audit_mode=eff_audit_mode,
@@ -3132,8 +3132,8 @@ def render_role_k8s_manifests(
                 audit_mode=eff_audit_mode,
                 authorized_auditors=auditor_spiffe_csv,
                 consent_issuer_policy=(
-                    "assistant-bob=user:bob@org-beta.io:calendar_free_busy,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats;"
-                    "assistant-bob-standby=user:bob@org-beta.io:calendar_free_busy,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats"
+                    "assistant-bob=user:bob@org-beta.io:calendar_free_busy,propose_meeting,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats;"
+                    "assistant-bob-standby=user:bob@org-beta.io:calendar_free_busy,propose_meeting,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats"
                     if norm_top == "workspace"
                     else None
                 ),
@@ -3156,7 +3156,7 @@ def render_role_k8s_manifests(
                     llm_url=llm_url,
                     llm_model=llm_model,
                     agent_skills="workspace.tech_review,workspace.bob_private",
-                    supported_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
+                    supported_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
                     agent_priority=10,
                     agent_display_name="Bob Workspace Assistant",
                     enable_fault_injection=enable_fault_injection,
@@ -3166,8 +3166,8 @@ def render_role_k8s_manifests(
                     peer_name="bob",
                     peer_owner_sub="user:bob@org-beta.io",
                     resource_owner_sub="user:bob@org-beta.io",
-                    owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
-                    allowed_co_auth_tools="calendar_free_busy,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats",
+                    owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
+                    allowed_co_auth_tools="calendar_free_busy,propose_meeting,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats",
                     registry_mode=norm_reg,
                     **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
@@ -3190,7 +3190,7 @@ def render_role_k8s_manifests(
                     llm_url=llm_url,
                     llm_model=llm_model,
                     agent_skills="workspace.tech_review",
-                    supported_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
+                    supported_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
                     agent_priority=20,
                     agent_display_name="Bob Standby Assistant",
                     enable_fault_injection=enable_fault_injection,
@@ -3200,8 +3200,8 @@ def render_role_k8s_manifests(
                     peer_name="bob",
                     peer_owner_sub="user:bob@org-beta.io",
                     resource_owner_sub="user:bob@org-beta.io",
-                    owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
-                    allowed_co_auth_tools="calendar_free_busy,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats",
+                    owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,service_diag_read,pricing_floor_read,cohort_aggregate_stats,export_raw_patient_records",
+                    allowed_co_auth_tools="calendar_free_busy,propose_meeting,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats",
                     registry_mode=norm_reg,
                     **platform_agent_kwargs,
                     audit_mode=eff_audit_mode,
@@ -3517,8 +3517,8 @@ def render_role_k8s_manifests(
             audit_mode=eff_audit_mode,
             authorized_auditors=auditor_spiffe_csv,
             consent_issuer_policy=(
-                "assistant-carol=user:carol@org-payment.io:calendar_free_busy,sign_release,commit_joint_change,cohort_aggregate_stats;"
-                "assistant-carol-standby=user:carol@org-payment.io:calendar_free_busy,sign_release,commit_joint_change,cohort_aggregate_stats"
+                "assistant-carol=user:carol@org-payment.io:calendar_free_busy,propose_meeting,sign_release,commit_joint_change,cohort_aggregate_stats;"
+                "assistant-carol-standby=user:carol@org-payment.io:calendar_free_busy,propose_meeting,sign_release,commit_joint_change,cohort_aggregate_stats"
                 if norm_top == "workspace"
                 else None
             ),
@@ -3541,7 +3541,7 @@ def render_role_k8s_manifests(
                 llm_url=llm_url,
                 llm_model=llm_model,
                 agent_skills="workspace.biz_procurement,workspace.carol_private",
-                supported_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
+                supported_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,cohort_aggregate_stats,export_raw_patient_records",
                 agent_priority=10,
                 agent_display_name="Carol Commercial Assistant",
                 enable_fault_injection=enable_fault_injection,
@@ -3551,8 +3551,8 @@ def render_role_k8s_manifests(
                 peer_name="carol",
                 peer_owner_sub="user:carol@org-payment.io",
                 resource_owner_sub="user:carol@org-payment.io",
-                owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
-                allowed_co_auth_tools="calendar_free_busy,sign_release,commit_joint_change,cohort_aggregate_stats",
+                owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,cohort_aggregate_stats,export_raw_patient_records",
+                allowed_co_auth_tools="calendar_free_busy,propose_meeting,sign_release,commit_joint_change,cohort_aggregate_stats",
                 registry_mode=norm_reg,
                 **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,
@@ -3575,7 +3575,7 @@ def render_role_k8s_manifests(
                 llm_url=llm_url,
                 llm_model=llm_model,
                 agent_skills="workspace.biz_procurement",
-                supported_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
+                supported_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,cohort_aggregate_stats,export_raw_patient_records",
                 agent_priority=20,
                 agent_display_name="Carol Standby Assistant",
                 enable_fault_injection=enable_fault_injection,
@@ -3585,8 +3585,8 @@ def render_role_k8s_manifests(
                 peer_name="carol",
                 peer_owner_sub="user:carol@org-payment.io",
                 resource_owner_sub="user:carol@org-payment.io",
-                owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,cohort_aggregate_stats,export_raw_patient_records",
-                allowed_co_auth_tools="calendar_free_busy,sign_release,commit_joint_change,cohort_aggregate_stats",
+                owner_protected_tools="hr_salary_read,calendar_write,calendar_free_busy,propose_meeting,cohort_aggregate_stats,export_raw_patient_records",
+                allowed_co_auth_tools="calendar_free_busy,propose_meeting,sign_release,commit_joint_change,cohort_aggregate_stats",
                 registry_mode=norm_reg,
                 **platform_agent_kwargs,
                 audit_mode=eff_audit_mode,

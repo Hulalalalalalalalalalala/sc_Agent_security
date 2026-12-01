@@ -95,7 +95,7 @@ ROLE_METADATA: Dict[str, Dict[str, Any]] = {
         "namespace": "lineage-platform",
         "short": "platform",
         "default_base_port": 30500,
-        "default_console_port": 8880,
+        "default_console_port": 8887,
     },
     "alpha": {
         "trust_domain": "org-alpha.io",
@@ -107,8 +107,8 @@ ROLE_METADATA: Dict[str, Dict[str, Any]] = {
         "default_base_port": 31100,
         "default_console_port": 8888,
         "consent_issuer_policy": (
-            "assistant-alice=user:alice@org-alpha.io:calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats;"
-            "pi-assistant-alice=user:alice@org-alpha.io:calendar_free_busy,gateway_config_read,commit_joint_change,cohort_aggregate_stats"
+            "assistant-alice=user:alice@org-alpha.io:calendar_free_busy,propose_meeting,gateway_config_read,commit_joint_change,cohort_aggregate_stats;"
+            "pi-assistant-alice=user:alice@org-alpha.io:calendar_free_busy,propose_meeting,gateway_config_read,commit_joint_change,cohort_aggregate_stats"
         ),
     },
     "beta": {
@@ -121,7 +121,7 @@ ROLE_METADATA: Dict[str, Dict[str, Any]] = {
         "default_base_port": 31200,
         "default_console_port": 8889,
         "consent_issuer_policy": (
-            "assistant-bob=user:bob@org-beta.io:calendar_free_busy,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats"
+            "assistant-bob=user:bob@org-beta.io:calendar_free_busy,propose_meeting,service_diag_read,commit_joint_change,commit_negotiated_contract,cohort_aggregate_stats"
         ),
     },
     "pay": {
@@ -134,7 +134,7 @@ ROLE_METADATA: Dict[str, Dict[str, Any]] = {
         "default_base_port": 31300,
         "default_console_port": 8890,
         "consent_issuer_policy": (
-            "assistant-carol=user:carol@org-payment.io:calendar_free_busy,sign_release,commit_joint_change,cohort_aggregate_stats"
+            "assistant-carol=user:carol@org-payment.io:calendar_free_busy,propose_meeting,sign_release,commit_joint_change,cohort_aggregate_stats"
         ),
     },
 }
@@ -151,6 +151,7 @@ DEFAULT_WORKSPACE_TOOLS: Tuple[str, ...] = (
     "cohort_aggregate_stats",
     "federated_cohort_aggregate",
     "calendar_free_busy",
+    "propose_meeting",
     "sign_release",
 )
 
@@ -1412,6 +1413,7 @@ class NativeDomainNode:
                     "hr_salary_read",
                     "calendar_write",
                     "calendar_free_busy",
+                    "propose_meeting",
                     "gateway_config_read",
                     "cohort_aggregate_stats",
                     "export_raw_patient_records",
@@ -1426,12 +1428,14 @@ class NativeDomainNode:
                     "hr_salary_read",
                     "calendar_write",
                     "calendar_free_busy",
+                    "propose_meeting",
                     "gateway_config_read",
                     "cohort_aggregate_stats",
                     "export_raw_patient_records",
                 ),
                 allowed_co_auth_tools=(
                     "calendar_free_busy",
+                    "propose_meeting",
                     "gateway_config_read",
                     "commit_joint_change",
                     "cohort_aggregate_stats",
@@ -1451,15 +1455,24 @@ class NativeDomainNode:
                         "call_peer_private_tool",
                         "call_peer_cohort_stats",
                         "call_vault_tool",
+                        "get_my_calendar",
+                        "check_peer_calendar",
+                        "propose_peer_meeting",
                     ),
                     priority=10,
                     display_name="Pi Workspace Assistant (Alice)",
                     app_factory=self._start_native_pi_app,
                     runtime_kind="node_pi_agent",
                     resource_owner_sub="user:alice@org-alpha.io",
-                    owner_protected_tools=("hr_salary_read", "calendar_write", "calendar_free_busy"),
+                    owner_protected_tools=(
+                        "hr_salary_read",
+                        "calendar_write",
+                        "calendar_free_busy",
+                        "propose_meeting",
+                    ),
                     allowed_co_auth_tools=(
                         "calendar_free_busy",
+                        "propose_meeting",
                         "gateway_config_read",
                         "commit_joint_change",
                         "cohort_aggregate_stats",
@@ -1476,6 +1489,7 @@ class NativeDomainNode:
                     "hr_salary_read",
                     "calendar_write",
                     "calendar_free_busy",
+                    "propose_meeting",
                     "service_diag_read",
                     "pricing_floor_read",
                     "cohort_aggregate_stats",
@@ -1491,6 +1505,7 @@ class NativeDomainNode:
                     "hr_salary_read",
                     "calendar_write",
                     "calendar_free_busy",
+                    "propose_meeting",
                     "service_diag_read",
                     "pricing_floor_read",
                     "cohort_aggregate_stats",
@@ -1498,6 +1513,7 @@ class NativeDomainNode:
                 ),
                 allowed_co_auth_tools=(
                     "calendar_free_busy",
+                    "propose_meeting",
                     "service_diag_read",
                     "commit_joint_change",
                     "commit_negotiated_contract",
@@ -1529,6 +1545,7 @@ class NativeDomainNode:
                     "hr_salary_read",
                     "calendar_write",
                     "calendar_free_busy",
+                    "propose_meeting",
                     "cohort_aggregate_stats",
                     "export_raw_patient_records",
                 ),
@@ -1542,11 +1559,13 @@ class NativeDomainNode:
                     "hr_salary_read",
                     "calendar_write",
                     "calendar_free_busy",
+                    "propose_meeting",
                     "cohort_aggregate_stats",
                     "export_raw_patient_records",
                 ),
                 allowed_co_auth_tools=(
                     "calendar_free_busy",
+                    "propose_meeting",
                     "sign_release",
                     "commit_joint_change",
                     "cohort_aggregate_stats",
@@ -1842,6 +1861,19 @@ class NativeDomainNode:
         events.sort(key=lambda x: float(x.get("timestamp") or 0.0), reverse=True)
         return events[: max(1, min(int(limit), 200))]
 
+    def get_local_calendar(self) -> Optional[Dict[str, Any]]:
+        """Return this domain owner's local live calendar (for local 127.0.0.1 console ONLY)."""
+        preferred_by_role = {
+            "alpha": "assistant-alice",
+            "beta": "assistant-bob",
+            "pay": "assistant-carol",
+        }
+        wl_name = preferred_by_role.get(self.role)
+        wl = self._workloads.get(wl_name) if wl_name else None
+        if wl is not None and hasattr(wl.app, "get_local_calendar_view"):
+            return wl.app.get_local_calendar_view()
+        return None
+
     def get_state_snapshot(self) -> Dict[str, Any]:
         """Return cleanly separated `static_config` vs. `dynamic_state` for UI & CLI."""
         now_ts = time.time()
@@ -1917,6 +1949,7 @@ class NativeDomainNode:
             },
             "discovered_peers": self.discover_peers(),
             "recent_events": self.get_recent_events(limit=40),
+            "local_calendar": self.get_local_calendar(),
         }
 
     def run_interactive_chat(
@@ -1959,7 +1992,7 @@ class NativeDomainNode:
             max_amount=max(0.0, float(max_amount)),
             allowed_targets=list(DEFAULT_ALLOWED_TARGETS),
             param_whitelist={"project_code": ["PRJ-DEMO", "PRJ-M15", "PRJ-NATIVE"]},
-            max_calls=16,
+            max_calls=24,
         )
         t_mint0 = time.perf_counter()
         mint_resp = httpx.post(
@@ -2006,8 +2039,8 @@ class NativeDomainNode:
             )
             req_body: Dict[str, Any] = {
                 "prompt": clean_prompt,
-                "max_turns": 8,
-                "timeout_ms": int(min(110_000, max(15_000, timeout_sec * 1000))),
+                "max_turns": 14,
+                "timeout_ms": int(min(145_000, max(15_000, timeout_sec * 1000))),
             }
             if extra_data:
                 req_body.update(dict(extra_data))

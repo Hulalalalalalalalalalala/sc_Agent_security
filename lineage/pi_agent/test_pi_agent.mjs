@@ -90,6 +90,9 @@ test("Pi custom tools strictly exclude all shell/fs/exec tools", () => {
     "call_peer_private_tool",
     "call_peer_cohort_stats",
     "call_vault_tool",
+    "get_my_calendar",
+    "check_peer_calendar",
+    "propose_peer_meeting",
   ]);
   for (const forbidden of FORBIDDEN_SHELL_TOOL_NAMES) {
     assert.equal(names.includes(forbidden), false, `Forbidden tool exposed: ${forbidden}`);
@@ -458,5 +461,203 @@ test("M11 Round-2 regressions: cumulative max_turns, timeout across follow-ups, 
     await piSrv.close();
     await new Promise((r) => sdkSrv.server.close(r));
     await new Promise((r) => mockSc.close(r));
+  }
+});
+
+test("M16 meeting negotiation tools: get_my_calendar, check_peer_calendar, 409 conflict & propose_peer_meeting sync", async () => {
+  const sec = "loopback-secret-m16-meeting-test-11223344";
+  const calls = [];
+  let aliceSynced = false;
+
+  const mockSidecar = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const b = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      calls.push(b);
+      let code = 200;
+      let resp = {};
+      if (b.action === "request_peer_consent") {
+        resp = {
+          consent_handle: "chdl-m16bob000111222",
+          owner_sub: "user:bob@org-beta.io",
+          tools: ["calendar_free_busy", "propose_meeting"],
+        };
+      } else if (
+        b.action === "call_tool" &&
+        b.required_skill === "workspace.alice_private" &&
+        b.payload?.params?.name === "calendar_free_busy"
+      ) {
+        resp = {
+          upstream_status: 200,
+          upstream_body: {
+            result: {
+              data: {
+                owner: "user:alice@org-alpha.io",
+                desensitized: true,
+                slots: [{ window: "14:00-17:00", status: "FREE" }],
+                free_slots: ["14:00-17:00"],
+              },
+            },
+          },
+        };
+      } else if (
+        b.action === "call_mcp_coauth" &&
+        b.payload?.params?.name === "calendar_free_busy"
+      ) {
+        resp = {
+          upstream_status: 200,
+          upstream_body: {
+            result: {
+              data: {
+                owner: "user:bob@org-beta.io",
+                authorization_mode: "CO_AUTHORIZED",
+                desensitized: true,
+                slots: [
+                  { window: "14:00-15:00", status: "BUSY" },
+                  { window: "15:00-17:00", status: "FREE" },
+                ],
+                free_slots: ["15:00-17:00"],
+              },
+            },
+          },
+        };
+      } else if (
+        b.action === "call_mcp_coauth" &&
+        b.payload?.params?.name === "propose_meeting"
+      ) {
+        if (b.payload?.params?.arguments?.slot_window === "14:00-15:00") {
+          code = 409;
+          resp = {
+            upstream_status: 409,
+            upstream_body: {
+              error: "CALENDAR_SLOT_CONFLICT",
+              requested_slot: "14:00-15:00",
+              available_free_slots: ["15:00-17:00"],
+            },
+          };
+        } else {
+          resp = {
+            upstream_status: 200,
+            upstream_body: {
+              result: {
+                data: {
+                  owner: "user:bob@org-beta.io",
+                  authorization_mode: "CO_AUTHORIZED",
+                  status: "BOOKED",
+                  meeting_id: "MTG-BOB12345",
+                  slot_window: "15:00-16:00",
+                },
+              },
+            },
+          };
+        }
+      } else if (
+        b.action === "call_tool" &&
+        b.required_skill === "workspace.alice_private" &&
+        b.payload?.params?.name === "propose_meeting"
+      ) {
+        aliceSynced = true;
+        resp = {
+          upstream_status: 200,
+          upstream_body: {
+            result: {
+              data: {
+                owner: "user:alice@org-alpha.io",
+                status: "BOOKED",
+                meeting_id: "MTG-ALI12345",
+                slot_window: "15:00-16:00",
+              },
+            },
+          },
+        };
+      }
+      const raw = Buffer.from(JSON.stringify(resp), "utf8");
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(raw);
+    });
+  });
+  await new Promise((r) => mockSidecar.listen(0, "127.0.0.1", r));
+
+  const streamFn = makeScriptedStreamFn([
+    () =>
+      fauxAssistantMessage(
+        [
+          fauxToolCall("get_my_calendar", {}),
+          fauxToolCall("request_peer_owner_consent", {
+            peer: "bob",
+            tools: ["calendar_free_busy", "propose_meeting"],
+          }),
+        ],
+        { stopReason: "toolUse", responseId: "m16-t1" }
+      ),
+    () =>
+      fauxAssistantMessage(
+        [
+          fauxToolCall("check_peer_calendar", {
+            peer: "bob",
+            consent_handle: "chdl-m16bob000111222",
+          }),
+          fauxToolCall("propose_peer_meeting", {
+            peer: "bob",
+            slot_window: "14:00-15:00",
+            title: "LCT Review",
+            consent_handle: "chdl-m16bob000111222",
+          }),
+        ],
+        { stopReason: "toolUse", responseId: "m16-t2" }
+      ),
+    () =>
+      fauxAssistantMessage(
+        [
+          fauxToolCall("propose_peer_meeting", {
+            peer: "bob",
+            slot_window: "15:00-16:00",
+            title: "LCT Review",
+            consent_handle: "chdl-m16bob000111222",
+          }),
+        ],
+        { stopReason: "toolUse", responseId: "m16-t3" }
+      ),
+    () =>
+      fauxAssistantMessage([fauxText("Booked LCT Review at 15:00-16:00 (MTG-BOB12345).")], {
+        stopReason: "stop",
+        responseId: "m16-t4",
+      }),
+  ]);
+
+  const piSrv = await startPiAgentServer({
+    port: 0,
+    sidecarUrl: `http://127.0.0.1:${mockSidecar.address().port}`,
+    secretOverride: sec,
+    streamFnOverride: streamFn,
+  });
+  try {
+    const r = await postJson(
+      piSrv.url,
+      "/a2a/task",
+      { prompt: "Schedule a meeting with Bob." },
+      {
+        "X-LCT-Loopback-Auth": sec,
+        "X-LCT-Request-Id": "req-m16-1",
+        "X-LCT-Task-Id": "task-m16-1",
+        "X-LCT-Sub": "user:alice@org-alpha.io",
+      }
+    );
+    assert.equal(r.status, 200);
+    assert.equal(r.body.pi_runtime.shell_tools_exposed, false);
+    assert.equal(aliceSynced, true);
+    const conflictTrace = r.body.pi_runtime.tool_calls_trace.find(
+      (t) => t.tool_name === "propose_peer_meeting" && t.http_status === 409
+    );
+    assert.ok(conflictTrace);
+    const okTrace = r.body.pi_runtime.tool_calls_trace.find(
+      (t) => t.tool_name === "propose_peer_meeting" && t.http_status === 200
+    );
+    assert.ok(okTrace);
+    assert.equal(okTrace.lct_decision, "ALLOW_CO_AUTHORIZED");
+  } finally {
+    await piSrv.close();
+    await new Promise((r) => mockSidecar.close(r));
   }
 });

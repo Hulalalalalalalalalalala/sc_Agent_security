@@ -8,12 +8,12 @@
 
 | Peer Mesh Size (`N`) | Logical Hops | `oauth_centralized` P50 / P95 (`ms`, STS RPCs) | `oauth_federated` P50 / P95 (`ms`, STS RPCs) | `lct` P50 / P95 (`ms`, STS RPCs) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`4` Peers** | `5` | `85.75 / 87.13 ms` (`5` RPCs) | `120.65 / 145.04 ms` (`5` RPCs) | **`95.99 / 96.89 ms` (`0` RPCs)** |
-| **`24` Peers** | `15` | `169.92 / 170.44 ms` (`18` RPCs) | `181.08 / 182.41 ms` (`18` RPCs) | **`266.98 / 292.15 ms` (`0` RPCs)** |
+| **`4` Peers** | `5` | `196.54 / 199.67 ms` (`5` RPCs) | `208.84 / 229.28 ms` (`5` RPCs) | **`195.91 / 196.93 ms` (`0` RPCs)** |
+| **`24` Peers** | `15` | `389.66 / 439.41 ms` (`18` RPCs) | `478.45 / 556.22 ms` (`18` RPCs) | **`526.71 / 538.04 ms` (`0` RPCs)** |
 
 ## 2. Cascading Revocation & Decentralized On-Demand `DistributedAuditor` Scaling
 
 | Peer Mesh Size (`N`) | Revocation Convergence | `DistributedAuditor` Nodes Queried (Targeted BFS) | Signed Entries Pulled | BFS Pull + Verify Latency | Causal DAG Accuracy |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`4` Peers** | `4/4` in `85.3 ms` | `7/8` (`1` idle peers skipped) | `14` | `39.93 ms` | **`100.0%` (`0` anomalies)** |
-| **`24` Peers** | `24/24` in `438.43 ms` | `14/28` (`14` idle peers skipped) | `43` | `117.77 ms` | **`100.0%` (`0` anomalies)** |
+| **`4` Peers** | `4/4` in `187.63 ms` | `7/8` (`1` idle peers skipped) | `14` | `82.6 ms` | **`100.0%` (`0` anomalies)** |
+| **`24` Peers** | `24/24` in `876.07 ms` | `14/28` (`14` idle peers skipped) | `43` | `224.04 ms` | **`100.0%` (`0` anomalies)** |

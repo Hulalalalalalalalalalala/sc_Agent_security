@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from lineage.common.crypto import KeyPair
+from lineage.common.crypto import KeyPair, redact_sensitive
 from lineage.common.http_utils import HTTPRequestContext, ManagedHTTPService
 from lineage.common.mtls import WorkloadMTLSBundle, X509DomainAuthority
 from lineage.federation.anchors import (
@@ -277,6 +277,53 @@ class StandaloneDiscoveryPlatform:
         self.descriptor_store.set_own_descriptor(desc)
         return desc
 
+    def get_activity_logs(self, limit: int = 120) -> List[Dict[str, Any]]:
+        """Return newest-first sanitized platform activity logs (zero data-plane payload visibility)."""
+        return self.directory.get_activity_logs(limit=limit)
+
+    def get_platform_dashboard_snapshot(self, log_limit: int = 120) -> Dict[str, Any]:
+        """Return redacted dashboard state for the built-in localhost Platform Web Console."""
+        pins = self.anchor_store.all_pins()
+        trusted_set = set(self.syncer.trust_resolver.trusted_domains())
+        x509_pems = self.syncer.x509_trust_store.export_domain_pems()
+        all_domains = sorted(
+            {self.trust_domain, *pins.keys(), *trusted_set, *x509_pems.keys()}
+        )
+        onboarded_domains: List[Dict[str, Any]] = []
+        for td in all_domains:
+            anc = self.trust_anchor if td == self.trust_domain else pins.get(td, "")
+            onboarded_domains.append(
+                {
+                    "trust_domain": td,
+                    "trust_anchor": anc,
+                    "pinned": (td == self.trust_domain) or (td in pins),
+                    "bundle_loaded": td in trusted_set,
+                    "x509_loaded": td in x509_pems,
+                    "is_self": td == self.trust_domain,
+                }
+            )
+        active_cards = self.directory.list_active_cards()
+        return redact_sensitive(
+            {
+                "trust_domain": self.trust_domain,
+                "spiffe_id": self.spiffe_id,
+                "trust_anchor": self.trust_anchor,
+                "formatted_trust_anchor": self.formatted_trust_anchor,
+                "mtls_url": self.mtls_url,
+                "ca_bundle_url": self.ca_bundle_url,
+                "health_url": self.health_url,
+                "storage_path": self.storage_path,
+                "sqlite_wal_enabled": bool(self.directory._sqlite_wal_enabled),
+                "storage_healthy": bool(self.directory.is_storage_healthy()),
+                "data_plane_payload_visible": False,
+                "onboarded_domains": onboarded_domains,
+                "registered_cards": active_cards,
+                "active_card_count": len(active_cards),
+                "quarantined_spiffe_ids": self.directory.get_quarantined_spiffe_ids(),
+                "activity_logs": self.directory.get_activity_logs(limit=log_limit),
+            }
+        )
+
     def stop(self) -> None:
         if self._stop_hook is not None:
             self._stop_hook()
@@ -507,16 +554,32 @@ def start_standalone_platform_server(
             if cur == last_json_pins:
                 return False
             removed = set(last_json_pins.keys()) - set(cur.keys())
+            pinned_updates: List[Tuple[str, str]] = []
             for td_rem in removed:
                 anchor_store.remove_pin(td_rem)
                 changed = True
             for td_k, anc_v in cur.items():
                 if last_json_pins.get(td_k) != anc_v:
                     anchor_store.set_pin(td_k, anc_v)
+                    pinned_updates.append((td_k, anc_v))
                     changed = True
             last_json_pins.clear()
             last_json_pins.update(cur)
         if changed:
+            if dir_ref:
+                for td_rem in sorted(removed):
+                    dir_ref[0].record_activity(
+                        "TRUST_DOMAIN_EVICTED",
+                        trust_domain=td_rem,
+                        http_status=200,
+                    )
+                for td_k, anc_v in pinned_updates:
+                    dir_ref[0].record_activity(
+                        "TRUST_DOMAIN_PINNED",
+                        trust_domain=td_k,
+                        trust_anchor=anc_v,
+                        http_status=200,
+                    )
             syncer.reconcile_anchor_evictions()
             syncer.sync_all(require_all=False)
             persist_verified_peer_bundles(
@@ -599,6 +662,13 @@ def start_standalone_platform_server(
         storage_path=eff_storage_path,
     )
     dir_ref.append(directory)
+    for td_init, anc_init in sorted(anchor_store.all_pins().items()):
+        directory.record_activity(
+            "TRUST_DOMAIN_PINNED",
+            trust_domain=td_init,
+            trust_anchor=anc_init,
+            http_status=200,
+        )
     health_url = directory.start()
     assert directory.federation_base_url is not None
 
@@ -841,6 +911,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Read-only org-platform.io CA bundle & descriptor port (default: 30500)",
     )
     parser.add_argument(
+        "--console-port",
+        type=int,
+        default=-1,
+        help="Optional localhost-only Platform Web Dashboard port (e.g. 8887; -1 disables)",
+    )
+    parser.add_argument(
         "--trust-domain",
         default=DEFAULT_PLATFORM_TRUST_DOMAIN,
         help="Platform trust domain (default: org-platform.io)",
@@ -1046,6 +1122,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             child_cmd.extend(["--seed", sd])
         if args.no_require_pins:
             child_cmd.append("--no-require-pins")
+        if int(args.console_port) >= 0:
+            child_cmd.extend(["--console-port", str(int(args.console_port))])
 
         repo_root = str(Path(__file__).resolve().parents[2])
         child_env = dict(os.environ)
@@ -1128,6 +1206,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seeds=args.seed,
         advertise_host=(args.advertise_host.strip() or None),
     )
+    console_srv: Optional[Any] = None
+    console_url: Optional[str] = None
+    if int(args.console_port) >= 0:
+        from lineage.native.console import PlatformConsoleServer
+
+        console_srv = PlatformConsoleServer(srv, port=int(args.console_port))
+        console_url = console_srv.start()
+
     adv = args.advertise_host.strip() or ("127.0.0.1" if args.host == "0.0.0.0" else args.host)
     eff_mtls_p = int(urlsplit(srv.mtls_url).port or args.port)
     eff_ca_p = int(urlsplit(srv.ca_bundle_url).port or args.ca_port)
@@ -1141,6 +1227,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "ca_seed_endpoint": f"{adv}:{eff_ca_p}",
         "ca_bundle_url": f"http://{adv}:{eff_ca_p}",
         "health_url": local_health,
+        "console_url": console_url,
         "storage_path": srv.storage_path,
     }
     _atomic_write_json(eff_data_dir / "platform_info.json", info_payload, mode=0o600)
@@ -1153,6 +1240,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  Platform SPIFFE ID : {srv.spiffe_id}", flush=True)
     print(f"  Platform mTLS URL  : {info_payload['discovery_platform_url']}", flush=True)
     print(f"  CA Seed Endpoint   : {info_payload['ca_seed_endpoint']}", flush=True)
+    if console_url:
+        print(f"  Platform Dashboard : {console_url} (127.0.0.1 only)", flush=True)
     print(f"  SQLite WAL Storage : {srv.storage_path}", flush=True)
     print(f"  Data Directory     : {eff_data_dir}", flush=True)
     print(f"  Trust Anchor Line  : {srv.formatted_trust_anchor}", flush=True)
@@ -1160,6 +1249,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         stop_ev.wait()
     finally:
+        if console_srv is not None:
+            console_srv.stop()
         srv.stop()
         (eff_data_dir / "platform.pid").unlink(missing_ok=True)
     return 0

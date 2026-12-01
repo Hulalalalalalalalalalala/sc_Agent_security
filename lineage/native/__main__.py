@@ -34,7 +34,7 @@ from lineage.federation.anchors import (
 )
 from lineage.federation.locators import normalize_seed_endpoint
 from lineage.identity.spiffe import SpiffeId
-from lineage.native.console import NativeConsoleServer
+from lineage.native.console import NativeConsoleServer, PlatformConsoleServer
 from lineage.native.net_detect import detect_native_lan_ipv4
 from lineage.native.node_runtime import (
     NativeDemoCluster,
@@ -226,6 +226,14 @@ def _cmd_up(args: argparse.Namespace) -> int:
             advertise_host=adv_ip,
             allowed_locator_cidrs=cidrs,
         )
+        c_port = int(args.console_port)
+        if c_port < 0:
+            c_port = int(meta["default_console_port"])
+        plat_console: Optional[PlatformConsoleServer] = None
+        plat_console_url: Optional[str] = None
+        if c_port > 0:
+            plat_console = PlatformConsoleServer(srv, port=c_port)
+            plat_console_url = plat_console.start()
         eff_ca = int(urlsplit(srv.ca_bundle_url).port or ca_p)
         eff_mtls = int(urlsplit(srv.mtls_url).port or mtls_p)
         info = {
@@ -238,6 +246,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
             "discovery_platform_url": f"https://{adv_ip}:{eff_mtls}",
             "ca_seed_endpoint": f"{adv_ip}:{eff_ca}",
             "health_url": srv.health_url,
+            "console_url": plat_console_url,
             "storage_path": srv.storage_path,
             "data_dir": str(data_dir),
         }
@@ -249,6 +258,8 @@ def _cmd_up(args: argparse.Namespace) -> int:
         print(f"  PID / OS           : {os.getpid()} ({os.name}) · SQLite WAL: {srv.storage_path}", flush=True)
         print(f"  Discovery mTLS URL : {info['discovery_platform_url']}", flush=True)
         print(f"  CA Seed Endpoint   : --seed {info['ca_seed_endpoint']}", flush=True)
+        if plat_console_url:
+            print(f"  Platform Web UI    : {plat_console_url} (127.0.0.1 only)", flush=True)
         print(f"  Trust Anchor Line  : {srv.formatted_trust_anchor}", flush=True)
         print("  Peer Domain Flags  :", flush=True)
         print(
@@ -260,6 +271,8 @@ def _cmd_up(args: argparse.Namespace) -> int:
         try:
             stop_ev.wait()
         finally:
+            if plat_console is not None:
+                plat_console.stop()
             srv.stop()
             (data_dir / "node.pid").unlink(missing_ok=True)
         return 0
@@ -375,9 +388,12 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         and cluster.platform is not None
     )
 
+    plat_port = int(args.platform_console_port)
     beta_port = int(args.beta_console_port)
     pay_port = int(args.pay_console_port)
     alpha_port = int(args.console_port)
+    plat_console = PlatformConsoleServer(cluster.platform, port=plat_port)
+    plat_url = plat_console.start()
     beta_console = NativeConsoleServer(cluster.beta, port=beta_port)
     beta_url = beta_console.start()
     pay_console = NativeConsoleServer(cluster.pay, port=pay_port)
@@ -386,15 +402,27 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         cluster.alpha,
         port=alpha_port,
         peer_console_links={
-            "Bob Approval Console (org-beta.io)": beta_url,
-            "Carol Approval Console (org-payment.io)": pay_url,
+            f"Platform (:{plat_console.port})": plat_url,
+            f"Bob (:{beta_console.port})": beta_url,
+            f"Carol (:{pay_console.port})": pay_url,
         },
     )
     alpha_url = alpha_console.start()
-    beta_console.peer_console_links["Alice Pi Console (org-alpha.io)"] = alpha_url
-    beta_console.peer_console_links["Carol Approval Console (org-payment.io)"] = pay_url
-    pay_console.peer_console_links["Alice Pi Console (org-alpha.io)"] = alpha_url
-    pay_console.peer_console_links["Bob Approval Console (org-beta.io)"] = beta_url
+    plat_console.peer_console_links = {
+        f"Alice Pi (:{alpha_console.port})": alpha_url,
+        f"Bob (:{beta_console.port})": beta_url,
+        f"Carol (:{pay_console.port})": pay_url,
+    }
+    beta_console.peer_console_links = {
+        f"Platform (:{plat_console.port})": plat_url,
+        f"Alice Pi (:{alpha_console.port})": alpha_url,
+        f"Carol (:{pay_console.port})": pay_url,
+    }
+    pay_console.peer_console_links = {
+        f"Platform (:{plat_console.port})": plat_url,
+        f"Alice Pi (:{alpha_console.port})": alpha_url,
+        f"Bob (:{beta_console.port})": beta_url,
+    }
 
     elapsed = time.perf_counter() - t0
     stop_ev = threading.Event()
@@ -404,15 +432,16 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     print("=" * 78, flush=True)
     print(f" LCT Zero-Docker 4-Domain Solo Demo Ready in {elapsed:.2f}s (ZERO Docker!)", flush=True)
     print("=" * 78, flush=True)
-    print(f"  1. Alice Pi Interactive Console : {alpha_url}", flush=True)
-    print(f"  2. Bob Human Approval Console   : {beta_url}", flush=True)
-    print(f"  3. Carol Human Approval Console : {pay_url}", flush=True)
-    print(f"  4. Neutral Platform (SQLite WAL): {cluster.platform.mtls_url} ({cluster.platform.storage_path})", flush=True)
+    print(f"  1. Discovery Platform Dashboard : {plat_url}  (org-platform.io · SQLite WAL)", flush=True)
+    print(f"  2. Alice Pi Interactive Console : {alpha_url}  (org-alpha.io · Live Calendar + Pi)", flush=True)
+    print(f"  3. Bob Human Approval Console   : {beta_url}  (org-beta.io · Live Calendar + Approval)", flush=True)
+    print(f"  4. Carol Human Approval Console : {pay_url}  (org-payment.io · Live Calendar + Approval)", flush=True)
+    print(f"  5. Neutral Platform mTLS 1.3    : {cluster.platform.mtls_url} ({cluster.platform.storage_path})", flush=True)
     print(
-        f"  5. Real Node.js Pi Agent        : {'ACTIVE (@mariozechner/pi-agent-core)' if want_pi else 'Python fallback'} · LLM={args.llm_model}",
+        f"  6. Real Node.js Pi Agent        : {'ACTIVE (@mariozechner/pi-agent-core)' if want_pi else 'Python fallback'} · LLM={args.llm_model}",
         flush=True,
     )
-    print(f"  6. Live Human Approval (Bob/Car): {'ENABLED' if not args.no_interactive_approval else 'DISABLED'}", flush=True)
+    print(f"  7. Live Human Approval (Bob/Car): {'ENABLED' if not args.no_interactive_approval else 'DISABLED'}", flush=True)
     print("-" * 78, flush=True)
     print("  Terminal commands (open another terminal while this runs):", flush=True)
     print(f"    python -m lineage.native chat --console-url {alpha_url}", flush=True)
@@ -423,6 +452,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     try:
         stop_ev.wait()
     finally:
+        plat_console.stop()
         alpha_console.stop()
         beta_console.stop()
         pay_console.stop()
@@ -700,6 +730,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--no-pi", action="store_true", default=False)
     p_demo.add_argument("--no-interactive-approval", action="store_true", default=False)
     p_demo.add_argument("--approval-timeout", type=float, default=60.0)
+    p_demo.add_argument("--platform-console-port", type=int, default=8887)
     p_demo.add_argument("--console-port", type=int, default=8888)
     p_demo.add_argument("--beta-console-port", type=int, default=8889)
     p_demo.add_argument("--pay-console-port", type=int, default=8890)

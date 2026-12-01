@@ -79,10 +79,11 @@ python3 -m lineage.native demo --llm-url http://127.0.0.1:11434/v1 --llm-model q
 
 （若接入云端 OpenAI 兼容大模型，附加 `--llm-url https://api.openai.com/v1 --llm-model gpt-4o-mini --llm-api-key-file ~/.config/lct/api_key.txt`。）
 
-启动后终端将在 **2–3 秒内**输出三个仅绑定 `127.0.0.1` 的内置 Web 控制台地址（相互顶栏一键跳转）：
-1. **Alice 交互式 `Pi` 控制台（`org-alpha.io`）**：`http://127.0.0.1:8888`
-2. **Bob 人工审批共签控制台（`org-beta.io`）**：`http://127.0.0.1:8889`
-3. **Carol 人工审批共签控制台（`org-payment.io`）**：`http://127.0.0.1:8890`
+启动后终端将在 **2–3 秒内**输出四个仅绑定 `127.0.0.1` 的内置 Web 控制台地址（顶栏 4-Console Switcher 一键互跳）：
+1. **中立发现平台实时看板（`org-platform.io`）**：`http://127.0.0.1:8887`（SQLite WAL 卡片库 + 实时发现/注册/403 拦截日志，明确标注 `Zero Data-Plane Visibility`）
+2. **Alice 交互式 `Pi` 控制台（`org-alpha.io`）**：`http://127.0.0.1:8888`（真实 Node.js `Pi` + Alice 本地实时日历）
+3. **Bob 人工审批共签控制台（`org-beta.io`）**：`http://127.0.0.1:8889`（Bob 实时审批弹窗 + 拒绝附言改期建议 + Bob 本地实时日历）
+4. **Carol 人工审批共签控制台（`org-payment.io`）**：`http://127.0.0.1:8890`（Carol 实时审批弹窗 + 拒绝附言改期建议 + Carol 本地实时日历）
 
 也可在另外的终端窗口使用纯命令行交互：
 ```bash
@@ -148,23 +149,23 @@ python -m lineage.native seeds --role platform add <M1_IP>:31100 <M2_IP>:31200 <
 
 ## 6. 面向老师的 5 分钟现场交互演示脚本（Teacher Live Demo Script）
 
-打开两个并排浏览器窗口：左侧 **Alice `Pi` 控制台 (`http://127.0.0.1:8888`)**，右侧 **Bob 审批控制台 (`http://127.0.0.1:8889` 或 Machine 2 屏幕)**。
+通过顶栏 4-Console Switcher 打开四个标签页（或并排窗口）：**Platform 看板 (`:8887`)**、**Alice `Pi` 控制台 (`:8888`)**、**Bob 审批控制台 (`:8889`)**、**Carol 审批控制台 (`:8890`)**。
 
-1. **展示动静分离与中立平台发现**：
-   - 指着顶部 `STATIC · Persisted on Disk` 与 `DYNAMIC · Live / Ephemeral` 两张卡片，说明固定域根锚点/平台 SPIFFE ID 与动态自动探测的局域网 IP、短生命周期 SVID、注册卡片版本号之间的严格边界；
-   - 在 Alice 输入自由 Prompt（或点 1 号快捷芯片）：让真实 `Pi` 调用 `discover_workspace_peers` 查询中立 `org-platform.io` 上的所有已验签智能体。
-2. **演示零密钥防越权（0-RTT 格边界 & 跨主体 403 实时阻断）**：
-   - 输入自由 Prompt（或点 3 号芯片）：要求 `Pi` 读取 Bob 私有薪资工具 `hr_salary_read`；
-   - 展示实时 Trace 中 Alice 侧 `LineageSidecar` 在 **0-RTT 本地权限格校验**阶段直接阻断并返回 **`403 LATTICE_PERMISSION_DENIED`**（因为 `hr_salary_read` 不在 Alice 根授权格内，连网络包都不会发往 Bob；即使换用格内受保护工具，未经共签也会在 Bob 侧返回 **`403 CROSS_PRINCIPAL_DENIED`**，且对禁共签工具请求共签会在到达人工弹窗前被策略直接拒绝 **`403 COAUTH_TOOL_NOT_PERMITTED`**）。
-3. **演示跨机实时人工审批共签（Live Human-in-the-Loop Co-Auth）**：
-   - 在 Alice 侧输入自由 Prompt（或点 2 号芯片）：要求调用 Bob 受保护诊断工具 `service_diag_read`；
-   - 第一次单方探针被 Bob `LineageSidecar` 拒绝 `403 CROSS_PRINCIPAL_DENIED`；
-   - `Pi` 自主发起 `request_peer_owner_consent`（**Alice 全程不持有 Bob 的任何 OIDC 凭据！**）；
-   - **此时右侧 Bob 控制台立即弹出实时审批卡片**，显示请求方 `user:alice@org-alpha.io`、工具 `service_diag_read` 与倒计时：
-     - **先演示点击 `[Deny (403)]`** -> Alice 侧立即收到 `403 OWNER_CONSENT_DENIED`，同时 Bob 本地签名审计链记录不可抵赖的 `DENY` 条目；
-     - **再重试并点击 `[Approve & Sign via Domain CA]`** -> Bob 本地 Beta STS 实时签发 RS256 OIDC 令牌、Beta CA 实时签发 `CoAuthorizedToken`、Alice `LineageSidecar` 存入隔离钱包并仅向 Node.js `Pi` 返回不透明句柄 `chdl-...` -> `Pi` 重试诊断调用返回 **`200 ALLOW_CO_AUTHORIZED`**！
+1. **展示中立平台零数据面可见性与动静分离（`:8887` + `:8888`）**：
+   - 在 **Platform (`:8887`)** 展示 `org-platform.io` SQLite WAL 持久注册目录、已钉选 4 域 SHA-256 锚点与实时 `REGISTER_OK` / `DISCOVER_QUERY` 日志流，强调顶部 `ZERO DATA-PLANE VISIBILITY`（平台永远看不到对话内容、LCT 令牌和日程明细）；
+   - 在 **Alice (`:8888`)** 展示 `STATIC · Persisted on Disk` vs `DYNAMIC · Live / Ephemeral` 与三方差异化本地日历（Alice/Bob/Carol 的私有日程标题仅在各自本地控制台可见，永不外泄）。
+2. **演示三方跨域真实 `Pi` 会议协商与实时人工审批共签（核心高潮）**：
+   - 在 **Alice (`:8888`)** 点 1 号芯片（或自由输入中文 Prompt）：*「请帮我通过发现平台找到 Bob 和 Carol，查询他们脱敏忙闲日程并对比我的日程，找出三方共同空闲的 1 小时时段，预约一场主题为『LCT 跨域架构评审』的会议」*；
+   - 切到 **Platform (`:8887`)** 实时看到 `DISCOVER_QUERY` 脉冲，且无任何会议/用户负载；
+   - **Bob (`:8889`)** 与 **Carol (`:8890`)** 依次弹出实时审批卡片（`calendar_free_busy, propose_meeting`）：
+     - 可先演示在附言框输入改期理由（如 `"15:00 临时有事，请改约 15:30-16:30"`）后点击 **`[Deny (403)]`** -> Alice 侧 `Pi` 立即收到 `403 OWNER_CONSENT_DENIED` 及人类附言；
+     - 点击 **`[Approve & Sign via Domain CA]`** -> Bob/Carol 本域 STS/CA 实时签发 `CoAuthorizedToken` -> `Pi` 仅获取脱敏忙闲时间段（零私有会议标题），自主计算三方唯一 1 小时交集 **`15:00-16:00`** 并完成预约（若撞到忙时会自动收到 `409 CALENDAR_SLOT_CONFLICT`）；
+   - 刷新/观察 **Alice (`:8888`) / Bob (`:8889`) / Carol (`:8890`)** 的 **`My Calendar (Live)`** 面板：三方日历同步出现绿色 **`[BOOKED] 15:00-16:00 LCT 跨域架构评审`** 及真实 `MTG-*` 会议号与双主体共签证明！
+3. **演示零密钥防越权强写日历 & 防越权查薪资（403 实时阻断）**：
+   - 在 Alice 点 3 号芯片尝试调用 Bob 的 `calendar_write`（强写日历）或 4 号芯片尝试读取 `hr_salary_read`；
+   - 展示实时 Trace 中 `LineageSidecar` 立即返回 **`403 LATTICE_PERMISSION_DENIED`**（0-RTT 格边界阻断；即使在格内，跨主体单方调用也会在 Bob 侧被 **`403 CROSS_PRINCIPAL_DENIED`** 阻断，且禁共签工具不会触发人工弹窗直接 **`403 COAUTH_TOOL_NOT_PERMITTED`**）。
 4. **演示去中心化 3A 审计与瞬时撤销**：
-   - 在 Alice 底部审计面板点击 **`Reconstruct Causal Graph`** -> 无中心审计服务器，stateless `DistributedAuditor` 经双向 mTLS 1.3 跨 `org-alpha.io` 与 `org-beta.io` 拉取各节点签名哈希链并输出 `reconstructed_complete=true, anomalies=[]`；
+   - 在 Alice 底部审计面板点击 **`Reconstruct Causal Graph`** -> 无中心审计服务器，stateless `DistributedAuditor` 经双向 mTLS 1.3 跨 `org-alpha.io`、`org-beta.io`、`org-payment.io` 拉取各节点签名哈希链并输出 `reconstructed_complete=true, anomalies=[]`；
    - 点击 **`Revoke Task`** -> 立即经本域 `RevocationService` 签发子树撤销事件。
 5. **演示中立平台重启零丢失**：
-   - 重启 `platform` 进程（`Ctrl+C` 后重新执行 `python -m lineage.native up --role platform`），无需 Bob 重新注册，刷新 Alice 面板可见全部已验证卡片仍在 SQLite WAL 中持久保留且版本号防回滚依然生效。
+   - 重启 `platform` 进程（`Ctrl+C` 后重新执行 `python -m lineage.native up --role platform`），在 `:8887` 看板日志中可见 `STARTUP_SQLITE_RESTORE`，无需 Bob/Carol 重新注册，全部已验证卡片在 SQLite WAL 中持久保留且版本号防回滚依然生效。

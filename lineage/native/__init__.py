@@ -6,7 +6,11 @@ and optional native Node.js 22+ (`@mariozechner/pi-agent-core`).
 
 from __future__ import annotations
 
-from lineage.native.console import NativeConsoleServer, scrub_console_payload
+from lineage.native.console import (
+    NativeConsoleServer,
+    PlatformConsoleServer,
+    scrub_console_payload,
+)
 from lineage.native.net_detect import (
     NativeIPWatcher,
     detect_native_lan_ipv4,
@@ -37,6 +41,7 @@ __all__ = [
     "NativeIPWatcher",
     "NativePiProcess",
     "NativeWorkloadTokenVerifier",
+    "PlatformConsoleServer",
     "ROLE_METADATA",
     "default_native_data_dir",
     "detect_native_lan_ipv4",

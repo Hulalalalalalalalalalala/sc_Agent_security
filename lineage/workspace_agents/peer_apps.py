@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import hmac
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -1418,6 +1419,65 @@ class WorkspaceVaultMCPApp:
         return 404, {"error": "route_not_found"}, {}
 
 
+_HHMM_RE = re.compile(r"(\d{1,2}):(\d{2})")
+
+_DEFAULT_CALENDAR_PROFILES: Dict[str, Dict[str, Any]] = {
+    "alice": {
+        "work_spans": ((540, 720), (780, 1020)),  # 09:00-12:00, 13:00-17:00
+        "busy": (
+            (540, 630, "Alpha Board Strategy (Confidential)"),
+            (780, 840, "Alpha Internal Budget Sync"),
+        ),
+    },
+    "bob": {
+        "work_spans": ((540, 720), (780, 1020)),  # 09:00-12:00, 13:00-17:00
+        "busy": (
+            (540, 720, "Beta Core Infra Drill (Private)"),
+            (840, 900, "Beta Security Architecture Review"),
+        ),
+    },
+    "carol": {
+        "work_spans": ((540, 1080),),  # 09:00-18:00
+        "busy": (
+            (660, 900, "Payment Clearing Audit (Restricted)"),
+            (990, 1080, "Settlement Sign-Off"),
+        ),
+    },
+    "dave": {
+        "work_spans": ((540, 720), (840, 960)),  # 09:00-12:00, 14:00-16:00
+        "busy": (
+            (540, 630, "Security Triage Standup (Private)"),
+        ),
+    },
+}
+
+
+def _format_hhmm(minutes: int) -> str:
+    h, m = divmod(int(minutes), 60)
+    return f"{h:02d}:{m:02d}"
+
+
+def _parse_hhmm_window(raw_window: Any) -> Tuple[int, int, str]:
+    """Parse flexible meeting window strings like '15:00-16:00' or '2026-12-02T15:00Z/16:00Z'."""
+    text = str(raw_window or "").strip()
+    matches = _HHMM_RE.findall(text)
+    if len(matches) < 2:
+        raise ValueError(
+            f"Malformed slot_window {raw_window!r}; expected 'HH:MM-HH:MM' (e.g. '15:00-16:00')"
+        )
+    sh, sm = int(matches[0][0]), int(matches[0][1])
+    eh, em = int(matches[1][0]), int(matches[1][1])
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 24 and 0 <= em <= 59):
+        raise ValueError(f"Out-of-range clock time in slot_window {raw_window!r}")
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    if end_min > 24 * 60 or end_min <= start_min:
+        raise ValueError(
+            f"Invalid interval in slot_window {raw_window!r}: end must be after start within 00:00-24:00"
+        )
+    return start_min, end_min, f"{_format_hhmm(start_min)}-{_format_hhmm(end_min)}"
+
+
 class WorkspaceAssistantPeerApp:
     """Symmetric Peer Workspace Assistant (`alice` | `bob` | `carol` | `dave`).
 
@@ -1454,6 +1514,21 @@ class WorkspaceAssistantPeerApp:
             max_study_epsilon=float(os.environ.get("LCT_MAX_STUDY_DP_EPSILON", "4.0")),
             min_cohort_k=25,
         )
+        cal_prof = _DEFAULT_CALENDAR_PROFILES.get(
+            self.peer_name, _DEFAULT_CALENDAR_PROFILES["dave"]
+        )
+        self._calendar_work_spans: Tuple[Tuple[int, int], ...] = tuple(cal_prof["work_spans"])
+        self._calendar_busy_blocks: List[Dict[str, Any]] = [
+            {
+                "start_min": int(st_m),
+                "end_min": int(en_m),
+                "window": f"{_format_hhmm(st_m)}-{_format_hhmm(en_m)}",
+                "status": "BUSY",
+                "private_title": str(ptitle),
+            }
+            for st_m, en_m, ptitle in cal_prof["busy"]
+        ]
+        self._booked_meetings: List[Dict[str, Any]] = []
         self.a2a_engine = A2AServerEngine(
             agent_name=f"assistant-{self.peer_name}-{self.instance_label}",
             work_handler=self._a2a_work,
@@ -1566,6 +1641,95 @@ class WorkspaceAssistantPeerApp:
         return entry.get("compact_token"), None
 
     # -------------------------------------------------------------------------
+    # Local Differentiated Calendar Engine (Owner-Private Titles vs Desensitized Free/Busy)
+    # -------------------------------------------------------------------------
+    def _compute_calendar_timeline_locked(self) -> Tuple[List[Dict[str, Any]], List[str]]:
+        occupied: List[Dict[str, Any]] = [dict(b) for b in self._calendar_busy_blocks]
+        for mtg in self._booked_meetings:
+            occupied.append(dict(mtg))
+        occupied.sort(key=lambda x: (int(x["start_min"]), int(x["end_min"])))
+
+        entries: List[Dict[str, Any]] = list(occupied)
+        free_windows: List[str] = []
+        for ws_start, ws_end in self._calendar_work_spans:
+            cursor = ws_start
+            for blk in occupied:
+                bs = int(blk["start_min"])
+                be = int(blk["end_min"])
+                if be <= ws_start or bs >= ws_end:
+                    continue
+                if bs > cursor:
+                    win = f"{_format_hhmm(cursor)}-{_format_hhmm(min(bs, ws_end))}"
+                    free_windows.append(win)
+                    entries.append(
+                        {
+                            "start_min": cursor,
+                            "end_min": min(bs, ws_end),
+                            "window": win,
+                            "status": "FREE",
+                        }
+                    )
+                cursor = max(cursor, min(be, ws_end))
+            if cursor < ws_end:
+                win = f"{_format_hhmm(cursor)}-{_format_hhmm(ws_end)}"
+                free_windows.append(win)
+                entries.append(
+                    {
+                        "start_min": cursor,
+                        "end_min": ws_end,
+                        "window": win,
+                        "status": "FREE",
+                    }
+                )
+        entries.sort(key=lambda x: (int(x["start_min"]), int(x["end_min"])))
+        return entries, free_windows
+
+    def get_desensitized_calendar_slots(self) -> Tuple[List[Dict[str, str]], List[str]]:
+        """Return strictly desensitized free/busy/booked windows (ZERO private titles/notes!)."""
+        with self._lock:
+            entries, free_windows = self._compute_calendar_timeline_locked()
+        slots = [
+            {"window": str(e["window"]), "status": str(e["status"])}
+            for e in entries
+        ]
+        return slots, list(free_windows)
+
+    def get_local_calendar_view(self) -> Dict[str, Any]:
+        """Return full owner-local calendar (including private titles & booked meetings) for local console ONLY."""
+        with self._lock:
+            entries, free_windows = self._compute_calendar_timeline_locked()
+            booked = [dict(m) for m in self._booked_meetings]
+        clean_entries: List[Dict[str, Any]] = []
+        for e in entries:
+            item: Dict[str, Any] = {
+                "window": str(e["window"]),
+                "status": str(e["status"]),
+            }
+            if e.get("status") == "BUSY":
+                item["title"] = str(e.get("private_title") or "Busy")
+                item["private"] = True
+            elif e.get("status") == "BOOKED":
+                item["meeting_id"] = str(e.get("meeting_id") or "")
+                item["title"] = str(e.get("title") or "Cross-Org Meeting")
+                item["organizer"] = str(e.get("organizer") or "")
+                item["participants"] = list(e.get("participants") or [])
+                item["agenda"] = str(e.get("agenda") or "")
+                item["co_authorized_principals"] = list(e.get("co_authorized_principals") or [])
+                item["task_id"] = str(e.get("task_id") or "")
+                item["private"] = False
+            else:
+                item["title"] = "Available"
+                item["private"] = False
+            clean_entries.append(item)
+        return {
+            "owner": self.owner_sub,
+            "peer_name": self.peer_name,
+            "entries": clean_entries,
+            "booked_meetings": booked,
+            "free_slots": free_windows,
+        }
+
+    # -------------------------------------------------------------------------
     # Owner-Protected Local Private Workspace Tools (`/mcp` & A2A private ops)
     # -------------------------------------------------------------------------
     def _handle_private_tool(
@@ -1577,6 +1741,7 @@ class WorkspaceAssistantPeerApp:
         decision: str,
         co_auth_principals: Tuple[str, ...],
         req_id: str = "",
+        task_id: str = "",
     ) -> Tuple[int, Dict[str, Any]]:
         is_owner = sub == self.owner_sub
         is_co_auth_with_owner = (
@@ -1635,6 +1800,7 @@ class WorkspaceAssistantPeerApp:
                     },
                 )
             # Desensitized slots ONLY: zero private meeting titles, attendees, or notes!
+            desens_slots, free_slots = self.get_desensitized_calendar_slots()
             return (
                 200,
                 {
@@ -1643,11 +1809,146 @@ class WorkspaceAssistantPeerApp:
                     "authorization_mode": "CO_AUTHORIZED" if is_co_auth_with_owner else "OWNER_DIRECT",
                     "co_authorized_principals": list(co_auth_principals),
                     "desensitized": True,
-                    "slots": [
-                        {"window": "2026-12-01T09:00Z/10:30Z", "status": "BUSY"},
-                        {"window": "2026-12-01T10:30Z/12:00Z", "status": "FREE"},
-                        {"window": "2026-12-01T14:00Z/16:00Z", "status": "FREE"},
-                    ],
+                    "slots": desens_slots,
+                    "free_slots": free_slots,
+                },
+            )
+
+        if tool_name == "propose_meeting":
+            if not (is_owner or is_co_auth_with_owner):
+                return (
+                    403,
+                    {
+                        "error": "CROSS_PRINCIPAL_DENIED",
+                        "detail": (
+                            f"propose_meeting for {self.owner_sub!r} requires owner auth or "
+                            "explicit Dual-Principal CoAuthorizedToken"
+                        ),
+                    },
+                )
+            raw_slot = (
+                args.get("slot_window")
+                or args.get("window")
+                or args.get("time_slot")
+                or ""
+            )
+            try:
+                st_m, en_m, norm_win = _parse_hhmm_window(raw_slot)
+            except ValueError as exc:
+                return (
+                    400,
+                    {
+                        "error": "INVALID_SLOT_WINDOW",
+                        "detail": str(exc),
+                        "owner": self.owner_sub,
+                    },
+                )
+            title = str(args.get("title") or "Cross-Org Sync").strip()[:160]
+            organizer = str(args.get("organizer") or sub or self.owner_sub).strip()[:120]
+            agenda = str(args.get("agenda") or "").strip()[:300]
+            raw_parts = args.get("participants")
+            if isinstance(raw_parts, (list, tuple, set)):
+                participants = [str(p).strip() for p in raw_parts if str(p).strip()][:16]
+            elif isinstance(raw_parts, str) and raw_parts.strip():
+                participants = [p.strip() for p in raw_parts.split(",") if p.strip()][:16]
+            else:
+                participants = sorted({p for p in (organizer, self.owner_sub) if p})
+            if self.owner_sub not in participants:
+                participants.append(self.owner_sub)
+            clean_tid = str(task_id or args.get("task_id") or "").strip()
+
+            with self._lock:
+                # Idempotent replay check for same (task_id, slot_window, title)
+                for existing in self._booked_meetings:
+                    if (
+                        clean_tid
+                        and existing.get("task_id") == clean_tid
+                        and existing.get("window") == norm_win
+                        and existing.get("title") == title
+                    ):
+                        merged_p = list(existing.get("participants") or [])
+                        for p in participants:
+                            if p not in merged_p:
+                                merged_p.append(p)
+                        existing["participants"] = merged_p
+                        return (
+                            200,
+                            {
+                                "owner": self.owner_sub,
+                                "tool": "propose_meeting",
+                                "authorization_mode": (
+                                    "CO_AUTHORIZED" if is_co_auth_with_owner else "OWNER_DIRECT"
+                                ),
+                                "co_authorized_principals": list(co_auth_principals),
+                                "status": "BOOKED",
+                                "idempotent_replay": True,
+                                "meeting_id": existing["meeting_id"],
+                                "slot_window": norm_win,
+                                "title": existing["title"],
+                                "organizer": existing["organizer"],
+                                "participants": list(existing["participants"]),
+                                "agenda": existing["agenda"],
+                                "task_id": clean_tid,
+                            },
+                        )
+
+                in_work_span = any(
+                    ws_s <= st_m and en_m <= ws_e for ws_s, ws_e in self._calendar_work_spans
+                )
+                overlaps = any(
+                    st_m < int(b["end_min"]) and int(b["start_min"]) < en_m
+                    for b in (*self._calendar_busy_blocks, *self._booked_meetings)
+                )
+                if not in_work_span or overlaps:
+                    _, avail_free = self._compute_calendar_timeline_locked()
+                    return (
+                        409,
+                        {
+                            "error": "CALENDAR_SLOT_CONFLICT",
+                            "owner": self.owner_sub,
+                            "requested_slot": norm_win,
+                            "detail": (
+                                f"Requested slot {norm_win} conflicts with existing BUSY/BOOKED "
+                                f"schedule for {self.owner_sub}"
+                            ),
+                            "available_free_slots": avail_free,
+                        },
+                    )
+
+                mtg_id = f"MTG-{uuid.uuid4().hex[:8].upper()}"
+                rec: Dict[str, Any] = {
+                    "meeting_id": mtg_id,
+                    "start_min": st_m,
+                    "end_min": en_m,
+                    "window": norm_win,
+                    "slot_window": norm_win,
+                    "title": title,
+                    "organizer": organizer,
+                    "participants": participants,
+                    "agenda": agenda,
+                    "co_authorized_principals": list(co_auth_principals),
+                    "task_id": clean_tid,
+                    "status": "BOOKED",
+                    "booked_at": round(time.time(), 3),
+                }
+                self._booked_meetings.append(rec)
+
+            return (
+                200,
+                {
+                    "owner": self.owner_sub,
+                    "tool": "propose_meeting",
+                    "authorization_mode": "CO_AUTHORIZED" if is_co_auth_with_owner else "OWNER_DIRECT",
+                    "co_authorized_principals": list(co_auth_principals),
+                    "status": "BOOKED",
+                    "idempotent_replay": False,
+                    "meeting_id": mtg_id,
+                    "slot_window": norm_win,
+                    "title": title,
+                    "organizer": organizer,
+                    "participants": list(participants),
+                    "agenda": agenda,
+                    "task_id": clean_tid,
                 },
             )
 
@@ -2001,6 +2302,7 @@ class WorkspaceAssistantPeerApp:
                 decision=decision,
                 co_auth_principals=co_auth_principals,
                 req_id=req_id,
+                task_id=task_id,
             )
 
         if op == "probe_peer_private_resource":
@@ -3439,6 +3741,7 @@ class WorkspaceAssistantPeerApp:
                 decision=decision,
                 co_auth_principals=co_principals,
                 req_id=req_id,
+                task_id=task_id,
             )
             if st != 200:
                 return st, data, {}

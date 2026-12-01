@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import ssl
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import httpx
 
@@ -18,6 +19,7 @@ from lineage.common.crypto import (
     CryptoError,
     jws_sign_compact,
     jws_verify_compact,
+    redact_sensitive,
     require_finite_timestamp,
     sha256_b64url,
 )
@@ -98,6 +100,8 @@ class AgentDirectoryService:
         self._cards: Dict[str, AgentCard] = {}
         self._max_versions: Dict[str, int] = {}
         self._quarantined_spiffe_ids: Set[str] = set()
+        self._activity_log: Deque[Dict[str, Any]] = deque(maxlen=500)
+        self._sqlite_wal_enabled: bool = False
         self.storage_path: Optional[str] = (
             str(storage_path).strip() if storage_path and str(storage_path).strip() else None
         )
@@ -180,7 +184,8 @@ class AgentDirectoryService:
                 os.chmod(db_file, 0o660)
             except OSError:
                 pass
-        conn.execute("PRAGMA journal_mode=WAL;")
+        wal_row = conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+        self._sqlite_wal_enabled = bool(wal_row and str(wal_row[0]).strip().lower() == "wal")
         conn.execute("PRAGMA synchronous=FULL;")
         conn.execute(
             """
@@ -240,9 +245,10 @@ class AgentDirectoryService:
                 except Exception:
                     continue
 
-            self._db_conn.execute(
+            del_cur = self._db_conn.execute(
                 "DELETE FROM agent_cards WHERE expires_at <= ?", (now_ts,)
             )
+            expired_purged = max(0, int(del_cur.rowcount or 0))
             for (q_sid,) in self._db_conn.execute(
                 "SELECT spiffe_id FROM quarantined_workloads"
             ).fetchall():
@@ -281,6 +287,17 @@ class AgentDirectoryService:
                     [(cid,) for cid in corrupted_ids],
                 )
             self._db_conn.commit()
+            restored_n = len(self._cards)
+            corrupted_n = len(corrupted_ids)
+        self.record_activity(
+            "STARTUP_SQLITE_RESTORE",
+            restored_valid_cards=restored_n,
+            expired_purged=expired_purged,
+            corrupted_purged=corrupted_n,
+            storage_path=self.storage_path,
+            sqlite_wal_enabled=self._sqlite_wal_enabled,
+            http_status=200,
+        )
 
     def _persist_card_locked(self, card: AgentCard) -> None:
         if self._db_conn is None:
@@ -360,6 +377,59 @@ class AgentDirectoryService:
         now_ts = time.time()
         with self._lock:
             return sum(1 for c in self._cards.values() if c.expires_at > now_ts)
+
+    def record_activity(self, event_type: str, **fields: Any) -> Dict[str, Any]:
+        """Record a sanitized control-plane discovery/registration event (zero data-plane visibility)."""
+        entry: Dict[str, Any] = {
+            "id": f"plat-ev-{uuid.uuid4().hex[:10]}",
+            "timestamp": round(time.time(), 3),
+            "event_type": str(event_type),
+            "data_plane_payload_visible": False,
+        }
+        for k, v in fields.items():
+            if v is not None:
+                entry[k] = redact_sensitive(v)
+        with self._lock:
+            self._activity_log.append(entry)
+        return entry
+
+    def get_activity_logs(self, limit: int = 120) -> List[Dict[str, Any]]:
+        """Return newest-first sanitized platform activity log entries."""
+        lim = max(1, min(int(limit), 500))
+        with self._lock:
+            items = list(self._activity_log)
+        items.reverse()
+        return [dict(x) for x in items[:lim]]
+
+    def list_active_cards(self) -> List[Dict[str, Any]]:
+        """Return active, non-expired, verified AgentCard summaries for platform dashboard."""
+        now_ts = time.time()
+        cards = self.discover_cards(only_healthy=False, now=now_ts)
+        with self._lock:
+            qset = set(self._quarantined_spiffe_ids)
+        out: List[Dict[str, Any]] = []
+        for c in cards:
+            is_q = c.spiffe_id in qset or c.status == AgentStatus.QUARANTINED
+            out.append(
+                {
+                    "spiffe_id": c.spiffe_id,
+                    "name": c.name,
+                    "trust_domain": c.trust_domain,
+                    "skills": list(c.skills),
+                    "primary_endpoint": c.endpoint,
+                    "endpoint": c.endpoint,
+                    "version": c.version,
+                    "priority": c.priority,
+                    "ttl_remaining_sec": round(max(0.0, c.expires_at - now_ts), 1),
+                    "status": "QUARANTINED" if is_q else c.status.value,
+                    "signature_verified": True,
+                }
+            )
+        return out
+
+    def get_quarantined_spiffe_ids(self) -> List[str]:
+        with self._lock:
+            return sorted(self._quarantined_spiffe_ids)
 
     def _http_verify_kwarg(
         self,
@@ -721,6 +791,13 @@ class AgentDirectoryService:
                         else ""
                     )
                     if req.peer_spiffe_id and req.peer_spiffe_id != raw_sid:
+                        self.record_activity(
+                            "REGISTER_DENIED",
+                            spiffe_id=raw_sid,
+                            peer_spiffe_id=req.peer_spiffe_id,
+                            reason="mtls_card_spiffe_mismatch",
+                            http_status=403,
+                        )
                         return (
                             403,
                             {
@@ -785,6 +862,20 @@ class AgentDirectoryService:
                 "/v1/federation/descriptors",
             )
         ):
+            if req.path == "/v1/agents/register":
+                self.record_activity(
+                    "REGISTER_DENIED",
+                    peer_spiffe_id="",
+                    reason="mtls_required_for_platform_write",
+                    http_status=403,
+                )
+            elif req.path == "/v1/agents/quarantine":
+                self.record_activity(
+                    "QUARANTINE_DENIED",
+                    peer_spiffe_id="",
+                    reason="mtls_required_for_platform_write",
+                    http_status=403,
+                )
             return (
                 403,
                 {
@@ -800,16 +891,36 @@ class AgentDirectoryService:
             body = req.json()
             card_payload = body.get("agent_card", body) if isinstance(body, Mapping) else None
             if not isinstance(card_payload, Mapping):
+                self.record_activity(
+                    "REGISTER_DENIED",
+                    peer_spiffe_id=req.peer_spiffe_id or "",
+                    reason="invalid_agent_card_payload",
+                    http_status=403,
+                )
                 return 403, {"error": "invalid_agent_card_payload"}, {}
+            raw_sid = str(card_payload.get("spiffe_id") or "").strip()
+            raw_ctd = str(card_payload.get("trust_domain") or "").strip().lower()
             if req.peer_spiffe_id:
-                raw_sid = str(card_payload.get("spiffe_id") or "").strip()
-                raw_ctd = str(card_payload.get("trust_domain") or "").strip().lower()
                 try:
                     peer_sp = SpiffeId.parse(req.peer_spiffe_id)
                 except IdentityError:
+                    self.record_activity(
+                        "REGISTER_DENIED",
+                        spiffe_id=raw_sid,
+                        peer_spiffe_id=req.peer_spiffe_id,
+                        reason="invalid_peer_spiffe_id",
+                        http_status=403,
+                    )
                     return 403, {"error": "invalid_peer_spiffe_id"}, {}
                 if self._is_shared_registry:
                     if peer_sp.uri != raw_sid:
+                        self.record_activity(
+                            "REGISTER_DENIED",
+                            spiffe_id=raw_sid,
+                            peer_spiffe_id=peer_sp.uri,
+                            reason="mtls_card_spiffe_mismatch",
+                            http_status=403,
+                        )
                         return (
                             403,
                             {
@@ -824,6 +935,13 @@ class AgentDirectoryService:
                 else:
                     if peer_sp.path == "/ns/sys/sa/directory":
                         if raw_ctd and peer_sp.trust_domain != raw_ctd:
+                            self.record_activity(
+                                "REGISTER_DENIED",
+                                spiffe_id=raw_sid,
+                                peer_spiffe_id=peer_sp.uri,
+                                reason="cross_domain_directory_overwrite_forbidden",
+                                http_status=403,
+                            )
                             return (
                                 403,
                                 {
@@ -836,6 +954,13 @@ class AgentDirectoryService:
                                 {},
                             )
                     elif peer_sp.uri != raw_sid:
+                        self.record_activity(
+                            "REGISTER_DENIED",
+                            spiffe_id=raw_sid,
+                            peer_spiffe_id=peer_sp.uri,
+                            reason="mtls_card_spiffe_mismatch",
+                            http_status=403,
+                        )
                         return (
                             403,
                             {
@@ -847,7 +972,25 @@ class AgentDirectoryService:
             try:
                 card = self.register_card_direct(card_payload)
             except AgentCardError as exc:
+                self.record_activity(
+                    "REGISTER_DENIED",
+                    spiffe_id=raw_sid,
+                    trust_domain=raw_ctd,
+                    peer_spiffe_id=req.peer_spiffe_id or "",
+                    reason=str(exc),
+                    http_status=403,
+                )
                 return 403, {"error": "agent_card_rejected", "detail": str(exc)}, {}
+            self.record_activity(
+                "REGISTER_OK",
+                spiffe_id=card.spiffe_id,
+                trust_domain=card.trust_domain,
+                version=card.version,
+                skills=list(card.skills),
+                primary_endpoint=card.endpoint,
+                peer_spiffe_id=req.peer_spiffe_id or "",
+                http_status=200,
+            )
             self._notify_federation_peers()
             return (
                 200,
@@ -865,196 +1008,226 @@ class AgentDirectoryService:
             return 200, {"synced": True, "imported": imported}, {}
 
         if req.method == "POST" and req.path == "/v1/agents/quarantine":
-            # Signed administrative/resilience quarantine command with strict domain & delegator scope
-            body = req.json()
-            try:
-                auth_mode = str(body.get("auth_mode", "workload"))
-                command_jws = str(body.get("command_jws", ""))
-                if not command_jws:
-                    return 403, {"error": "missing_command_jws"}, {}
+            def _run_quarantine() -> Tuple[int, Any, Dict[str, str]]:
+                body = req.json()
+                try:
+                    auth_mode = str(body.get("auth_mode", "workload"))
+                    command_jws = str(body.get("command_jws", ""))
+                    if not command_jws:
+                        return 403, {"error": "missing_command_jws"}, {}
 
-                if auth_mode == "domain_authority":
-                    caller_td = str(body.get("trust_domain", ""))
-                    _, cmd = self.trust_resolver.verify_domain_jws(
-                        command_jws,
-                        expected_trust_domain=caller_td,
-                        expected_typ="lct-quarantine+jwt",
-                    )
-                    reporter_uri = f"spiffe://{caller_td}/authority/root"
-                else:
-                    reporter_svid = str(body.get("reporter_svid", ""))
-                    svid_claims = self.trust_resolver.verify_workload_svid(reporter_svid)
-                    reporter_jwk = svid_claims["cnf"]["jwk"]
-                    reporter_jkt = str(svid_claims["cnf"]["jkt"])
-                    _, cmd = jws_verify_compact(
-                        command_jws, reporter_jwk, expected_typ="lct-quarantine+jwt"
-                    )
-                    reporter_uri = str(svid_claims["sub"])
+                    if auth_mode == "domain_authority":
+                        caller_td = str(body.get("trust_domain", ""))
+                        _, cmd = self.trust_resolver.verify_domain_jws(
+                            command_jws,
+                            expected_trust_domain=caller_td,
+                            expected_typ="lct-quarantine+jwt",
+                        )
+                        reporter_uri = f"spiffe://{caller_td}/authority/root"
+                    else:
+                        reporter_svid = str(body.get("reporter_svid", ""))
+                        svid_claims = self.trust_resolver.verify_workload_svid(reporter_svid)
+                        reporter_jwk = svid_claims["cnf"]["jwk"]
+                        reporter_jkt = str(svid_claims["cnf"]["jkt"])
+                        _, cmd = jws_verify_compact(
+                            command_jws, reporter_jwk, expected_typ="lct-quarantine+jwt"
+                        )
+                        reporter_uri = str(svid_claims["sub"])
 
-                target_spiffe = SpiffeId.parse(str(cmd["target_spiffe_id"]))
-                if req.peer_spiffe_id:
-                    peer_q_sp = SpiffeId.parse(req.peer_spiffe_id)
-                    if peer_q_sp.trust_domain != target_spiffe.trust_domain:
-                        return (
-                            403,
-                            {
-                                "error": "cross_domain_quarantine_forbidden",
-                                "detail": (
-                                    f"mTLS peer {peer_q_sp.uri!r} cannot quarantine "
-                                    f"foreign-domain target {target_spiffe.uri!r}"
-                                ),
-                            },
-                            {},
-                        )
-                    if (
-                        auth_mode != "domain_authority"
-                        and peer_q_sp.path != "/ns/sys/sa/directory"
-                        and peer_q_sp.uri != reporter_uri
-                    ):
-                        return (
-                            403,
-                            {
-                                "error": "mtls_quarantine_reporter_mismatch",
-                                "detail": (
-                                    f"mTLS peer {peer_q_sp.uri!r} mismatches signed reporter {reporter_uri!r}"
-                                ),
-                            },
-                            {},
-                        )
-                now_ts = time.time()
-                iat_val = require_finite_timestamp(cmd.get("iat"), "iat")
-                if abs(now_ts - iat_val) > 30.0:
-                    return 403, {"error": "stale_quarantine_command"}, {}
-
-                cmd_jti = str(cmd.get("jti") or sha256_b64url(command_jws.encode("ascii")))
-                if not self._cmd_replay_cache.check_and_record(cmd_jti, now=now_ts):
-                    return 403, {"error": "replayed_quarantine_command"}, {}
-
-                # Enforce strict trust-domain boundary & Hop-0 Root Coordinator / CA jurisdiction (`[HIGH-R2-01]`)
-                if auth_mode == "domain_authority":
-                    if caller_td != target_spiffe.trust_domain:
-                        return (
-                            403,
-                            {
-                                "error": "cross_domain_quarantine_forbidden",
-                                "detail": f"CA {caller_td!r} cannot quarantine {target_spiffe.uri!r}",
-                            },
-                            {},
-                        )
-                else:
-                    reporter_spiffe = SpiffeId.parse(reporter_uri)
-                    if reporter_spiffe.trust_domain != target_spiffe.trust_domain:
-                        return (
-                            403,
-                            {
-                                "error": "cross_domain_quarantine_forbidden",
-                                "detail": (
-                                    f"Workload {reporter_spiffe.uri!r} cannot globally quarantine "
-                                    f"foreign-domain workload {target_spiffe.uri!r}"
-                                ),
-                            },
-                            {},
-                        )
-                    # Quarantined callers are stripped of quarantine authority (`[MEDIUM-R3-01]`)
-                    if self._is_workload_quarantined(reporter_spiffe.uri):
-                        return (
-                            403,
-                            {
-                                "error": "quarantined_caller_forbidden",
-                                "detail": f"Quarantined caller {reporter_spiffe.uri!r} cannot quarantine peers",
-                            },
-                            {},
-                        )
-                    if reporter_spiffe.uri not in self._authorized_admins:
-                        if target_spiffe.path.startswith("/ns/sys/"):
+                    target_spiffe = SpiffeId.parse(str(cmd["target_spiffe_id"]))
+                    if req.peer_spiffe_id:
+                        peer_q_sp = SpiffeId.parse(req.peer_spiffe_id)
+                        if peer_q_sp.trust_domain != target_spiffe.trust_domain:
                             return (
                                 403,
                                 {
-                                    "error": "unauthorized_quarantine_caller",
-                                    "detail": "System infrastructure workload may only be quarantined by TrustDomainCA or authorized_admins",
-                                },
-                                {},
-                            )
-                        if reporter_spiffe.path.startswith(
-                            ("/ns/sandbox/", "/ns/untrusted/", "/ns/evil/")
-                        ):
-                            return (
-                                403,
-                                {
-                                    "error": "unauthorized_quarantine_caller",
-                                    "detail": "Sandbox/untrusted workload forbidden from global quarantine",
-                                },
-                                {},
-                            )
-                        auth_tok_str = cmd.get("authority_token") or body.get("authority_token")
-                        if not auth_tok_str or not isinstance(auth_tok_str, str):
-                            return (
-                                403,
-                                {
-                                    "error": "unauthorized_quarantine_caller",
-                                    "detail": "Same-domain non-admin workload must present unexpired 1-hop authority_token",
-                                },
-                                {},
-                            )
-                        parsed_auth = decode_token(auth_tok_str)
-                        if not isinstance(parsed_auth, LineageToken):
-                            return 403, {"error": "invalid_authority_token_kind"}, {}
-                        verify_lineage_token_cryptography(
-                            parsed_auth, self.trust_resolver, now=now_ts
-                        )
-                        if (
-                            parsed_auth.root.issuer_trust_domain != target_spiffe.trust_domain
-                            or parsed_auth.root.delegate_spiffe_id != reporter_spiffe.uri
-                            or parsed_auth.root.cnf_jkt != reporter_jkt
-                            or parsed_auth.root.max_depth < 1
-                            or reporter_spiffe.uri == target_spiffe.uri
-                            or len(parsed_auth.hops) != 1
-                            or parsed_auth.hops[0].issuer_spiffe_id != reporter_spiffe.uri
-                            or parsed_auth.hops[0].delegate_spiffe_id != target_spiffe.uri
-                        ):
-                            return (
-                                403,
-                                {
-                                    "error": "unauthorized_quarantine_caller",
+                                    "error": "cross_domain_quarantine_forbidden",
                                     "detail": (
-                                        f"{reporter_spiffe.uri!r} must present a valid 1-hop Root Coordinator "
-                                        f"authority_token directly delegating to {target_spiffe.uri!r}"
+                                        f"mTLS peer {peer_q_sp.uri!r} cannot quarantine "
+                                        f"foreign-domain target {target_spiffe.uri!r}"
                                     ),
                                 },
                                 {},
                             )
-                        trie = self._resolve_trie()
-                        hop0_coord = f"/{parsed_auth.root.task_id}/{parsed_auth.root.hop_segment}"
                         if (
-                            trie is not None
-                            and trie.check_lineage_path(
-                                hop0_coord,
-                                trust_domain=parsed_auth.root.issuer_trust_domain,
-                            )
-                            is not None
+                            auth_mode != "domain_authority"
+                            and peer_q_sp.path != "/ns/sys/sa/directory"
+                            and peer_q_sp.uri != reporter_uri
                         ):
                             return (
                                 403,
                                 {
-                                    "error": "revoked_authority_token",
-                                    "detail": f"Hop-0 lineage {hop0_coord!r} has already been revoked",
+                                    "error": "mtls_quarantine_reporter_mismatch",
+                                    "detail": (
+                                        f"mTLS peer {peer_q_sp.uri!r} mismatches signed reporter {reporter_uri!r}"
+                                    ),
                                 },
                                 {},
                             )
-            except (IdentityError, CryptoError, TokenError, KeyError, ValueError) as exc:
-                return 403, {"error": "invalid_quarantine_auth", "detail": str(exc)}, {}
+                    now_ts = time.time()
+                    iat_val = require_finite_timestamp(cmd.get("iat"), "iat")
+                    if abs(now_ts - iat_val) > 30.0:
+                        return 403, {"error": "stale_quarantine_command"}, {}
 
-            existed = self.quarantine_workload(target_spiffe.uri)
-            return (
-                200,
-                {
-                    "quarantined": True,
-                    "target_spiffe_id": target_spiffe.uri,
-                    "reporter": reporter_uri,
-                    "card_existed": existed,
-                },
-                {},
-            )
+                    cmd_jti = str(cmd.get("jti") or sha256_b64url(command_jws.encode("ascii")))
+                    if not self._cmd_replay_cache.check_and_record(cmd_jti, now=now_ts):
+                        return 403, {"error": "replayed_quarantine_command"}, {}
+
+                    # Enforce strict trust-domain boundary & Hop-0 Root Coordinator / CA jurisdiction (`[HIGH-R2-01]`)
+                    if auth_mode == "domain_authority":
+                        if caller_td != target_spiffe.trust_domain:
+                            return (
+                                403,
+                                {
+                                    "error": "cross_domain_quarantine_forbidden",
+                                    "detail": f"CA {caller_td!r} cannot quarantine {target_spiffe.uri!r}",
+                                },
+                                {},
+                            )
+                    else:
+                        reporter_spiffe = SpiffeId.parse(reporter_uri)
+                        if reporter_spiffe.trust_domain != target_spiffe.trust_domain:
+                            return (
+                                403,
+                                {
+                                    "error": "cross_domain_quarantine_forbidden",
+                                    "detail": (
+                                        f"Workload {reporter_spiffe.uri!r} cannot globally quarantine "
+                                        f"foreign-domain workload {target_spiffe.uri!r}"
+                                    ),
+                                },
+                                {},
+                            )
+                        # Quarantined callers are stripped of quarantine authority (`[MEDIUM-R3-01]`)
+                        if self._is_workload_quarantined(reporter_spiffe.uri):
+                            return (
+                                403,
+                                {
+                                    "error": "quarantined_caller_forbidden",
+                                    "detail": f"Quarantined caller {reporter_spiffe.uri!r} cannot quarantine peers",
+                                },
+                                {},
+                            )
+                        if reporter_spiffe.uri not in self._authorized_admins:
+                            if target_spiffe.path.startswith("/ns/sys/"):
+                                return (
+                                    403,
+                                    {
+                                        "error": "unauthorized_quarantine_caller",
+                                        "detail": "System infrastructure workload may only be quarantined by TrustDomainCA or authorized_admins",
+                                    },
+                                    {},
+                                )
+                            if reporter_spiffe.path.startswith(
+                                ("/ns/sandbox/", "/ns/untrusted/", "/ns/evil/")
+                            ):
+                                return (
+                                    403,
+                                    {
+                                        "error": "unauthorized_quarantine_caller",
+                                        "detail": "Sandbox/untrusted workload forbidden from global quarantine",
+                                    },
+                                    {},
+                                )
+                            auth_tok_str = cmd.get("authority_token") or body.get("authority_token")
+                            if not auth_tok_str or not isinstance(auth_tok_str, str):
+                                return (
+                                    403,
+                                    {
+                                        "error": "unauthorized_quarantine_caller",
+                                        "detail": "Same-domain non-admin workload must present unexpired 1-hop authority_token",
+                                    },
+                                    {},
+                                )
+                            parsed_auth = decode_token(auth_tok_str)
+                            if not isinstance(parsed_auth, LineageToken):
+                                return 403, {"error": "invalid_authority_token_kind"}, {}
+                            verify_lineage_token_cryptography(
+                                parsed_auth, self.trust_resolver, now=now_ts
+                            )
+                            if (
+                                parsed_auth.root.issuer_trust_domain != target_spiffe.trust_domain
+                                or parsed_auth.root.delegate_spiffe_id != reporter_spiffe.uri
+                                or parsed_auth.root.cnf_jkt != reporter_jkt
+                                or parsed_auth.root.max_depth < 1
+                                or reporter_spiffe.uri == target_spiffe.uri
+                                or len(parsed_auth.hops) != 1
+                                or parsed_auth.hops[0].issuer_spiffe_id != reporter_spiffe.uri
+                                or parsed_auth.hops[0].delegate_spiffe_id != target_spiffe.uri
+                            ):
+                                return (
+                                    403,
+                                    {
+                                        "error": "unauthorized_quarantine_caller",
+                                        "detail": (
+                                            f"{reporter_spiffe.uri!r} must present a valid 1-hop Root Coordinator "
+                                            f"authority_token directly delegating to {target_spiffe.uri!r}"
+                                        ),
+                                    },
+                                    {},
+                                )
+                            trie = self._resolve_trie()
+                            hop0_coord = f"/{parsed_auth.root.task_id}/{parsed_auth.root.hop_segment}"
+                            if (
+                                trie is not None
+                                and trie.check_lineage_path(
+                                    hop0_coord,
+                                    trust_domain=parsed_auth.root.issuer_trust_domain,
+                                )
+                                is not None
+                            ):
+                                return (
+                                    403,
+                                    {
+                                        "error": "revoked_authority_token",
+                                        "detail": f"Hop-0 lineage {hop0_coord!r} has already been revoked",
+                                    },
+                                    {},
+                                )
+                except (IdentityError, CryptoError, TokenError, KeyError, ValueError) as exc:
+                    return 403, {"error": "invalid_quarantine_auth", "detail": str(exc)}, {}
+
+                existed = self.quarantine_workload(target_spiffe.uri)
+                return (
+                    200,
+                    {
+                        "quarantined": True,
+                        "target_spiffe_id": target_spiffe.uri,
+                        "reporter": reporter_uri,
+                        "card_existed": existed,
+                    },
+                    {},
+                )
+
+            st_q, body_q, hdr_q = _run_quarantine()
+            if st_q != 200:
+                self.record_activity(
+                    "QUARANTINE_DENIED",
+                    peer_spiffe_id=req.peer_spiffe_id or "",
+                    reason=(
+                        str(body_q.get("error") or body_q.get("detail") or "quarantine_denied")
+                        if isinstance(body_q, Mapping)
+                        else "quarantine_denied"
+                    ),
+                    http_status=st_q,
+                )
+            else:
+                self.record_activity(
+                    "QUARANTINE_OK",
+                    target_spiffe_id=(
+                        str(body_q.get("target_spiffe_id") or "")
+                        if isinstance(body_q, Mapping)
+                        else ""
+                    ),
+                    reporter=(
+                        str(body_q.get("reporter") or "")
+                        if isinstance(body_q, Mapping)
+                        else ""
+                    ),
+                    peer_spiffe_id=req.peer_spiffe_id or "",
+                    http_status=200,
+                )
+            return st_q, body_q, hdr_q
 
         if req.method == "GET" and req.path == "/v1/federation/descriptors":
             if self.descriptor_store is None:
@@ -1103,23 +1276,51 @@ class AgentDirectoryService:
                     quarantined = spiffe_id in self._quarantined_spiffe_ids
                     had_watermark = spiffe_id in self._max_versions
             if card is None:
-                if had_watermark:
-                    return 404, {"error": "card_expired", "spiffe_id": spiffe_id}, {}
-                return 404, {"error": "not_found", "spiffe_id": spiffe_id}, {}
+                reason_nf = "card_expired" if had_watermark else "not_found"
+                self.record_activity(
+                    "GET_AGENT",
+                    spiffe_id=spiffe_id,
+                    peer_spiffe_id=req.peer_spiffe_id or "",
+                    http_status=404,
+                    reason=reason_nf,
+                )
+                return 404, {"error": reason_nf, "spiffe_id": spiffe_id}, {}
             if card.expires_at <= now_get:
                 with self._lock:
                     cur_c = self._cards.get(spiffe_id)
                     if cur_c is not None and cur_c.expires_at <= now_get:
                         self._cards.pop(spiffe_id, None)
                         self._delete_expired_card_locked(spiffe_id, now_get)
+                self.record_activity(
+                    "GET_AGENT",
+                    spiffe_id=spiffe_id,
+                    peer_spiffe_id=req.peer_spiffe_id or "",
+                    http_status=404,
+                    reason="card_expired",
+                )
                 return 404, {"error": "card_expired", "spiffe_id": spiffe_id}, {}
             if (
                 self.registry_mode == "platform"
                 and not self.trust_resolver.has_domain(card.trust_domain)
             ):
+                self.record_activity(
+                    "GET_AGENT",
+                    spiffe_id=spiffe_id,
+                    peer_spiffe_id=req.peer_spiffe_id or "",
+                    http_status=404,
+                    reason="domain_untrusted",
+                )
                 return 404, {"error": "domain_untrusted", "spiffe_id": spiffe_id}, {}
             if self._is_workload_quarantined(spiffe_id):
                 quarantined = True
+            self.record_activity(
+                "GET_AGENT",
+                spiffe_id=spiffe_id,
+                trust_domain=card.trust_domain,
+                peer_spiffe_id=req.peer_spiffe_id or "",
+                http_status=200,
+                reason="ok",
+            )
             return (
                 200,
                 {
@@ -1161,6 +1362,15 @@ class AgentDirectoryService:
                     exclude_spiffe_ids=excluded,
                     only_healthy=only_healthy,
                 )
+            self.record_activity(
+                "DISCOVER_QUERY",
+                skill=str(skill) if skill else "",
+                trust_domain=str(trust_domain) if trust_domain else "",
+                matched_count=len(cards),
+                matched_spiffe_ids=[c.spiffe_id for c in cards],
+                peer_spiffe_id=req.peer_spiffe_id or "",
+                http_status=200,
+            )
             return 200, {"agents": [c.to_dict() for c in cards]}, {}
 
         return 404, {"error": "route_not_found", "path": req.path}, {}

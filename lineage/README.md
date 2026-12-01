@@ -159,27 +159,31 @@ bash lineage/scripts/multihost.sh seeds add <GAMMA_IP>:<GAMMA_CA_PORT> --roles p
 
 ---
 
-## 7. Zero-Docker Cross-OS Native Runtime & Real Interactive `Pi` Console (Milestone 15)
+## 7. Zero-Docker Cross-OS Native Runtime, Platform Dashboard & Real `Pi` Meeting Negotiation (Milestones 15–16)
 
-Run the full 4-domain LCT architecture (`org-platform.io` + `org-alpha.io` + `org-beta.io` + `org-payment.io`) with **ZERO Docker, ZERO WSL2, ZERO Kind, and ZERO Keycloak JVM** natively on **macOS, Windows (native PowerShell), and Linux** (~47 MB platform, ~150–250 MB per domain, `<3s` startup) with a built-in `127.0.0.1` interactive Web Console and live human-in-the-loop Co-Authorization Approval UI:
+Run the full 4-domain LCT architecture (`org-platform.io` + `org-alpha.io` + `org-beta.io` + `org-payment.io`) with **ZERO Docker, ZERO WSL2, ZERO Kind, and ZERO Keycloak JVM** natively on **macOS, Windows (native PowerShell), and Linux** (~47 MB platform, ~150–250 MB per domain, `<3s` startup) with four linked `127.0.0.1` Web Consoles (Platform Discovery Dashboard + Alice `Pi` + Bob/Carol Live Calendars & Human Co-Auth Approval UI):
 
 ```bash
 # One-time lightweight setup (macOS / Linux / Windows PowerShell):
 pip install cryptography httpx pyyaml
 (cd lineage/pi_agent && npm ci --omit=dev)
 
-# Instant 4-domain solo demo on 1 laptop (~3s, <260 MB RAM, real Node.js Pi + Bob Approval UI):
+# Instant 4-domain solo demo on 1 laptop (~3s, <260 MB RAM, real Node.js Pi + Live Calendars):
 python3 -m lineage.native demo --llm-url http://127.0.0.1:11434/v1 --llm-model qwen2.5:3b
-# -> Open Alice Pi Console (http://127.0.0.1:8888) & Bob Human Approval Console (http://127.0.0.1:8889)
+# -> 4 Linked Localhost Web Consoles:
+#    1. Neutral Discovery Platform Dashboard : http://127.0.0.1:8887 (Zero Data-Plane Visibility + Live Log)
+#    2. Alice Pi Interactive Console         : http://127.0.0.1:8888 (Real Pi + Alice Live Calendar)
+#    3. Bob Human Approval Console           : http://127.0.0.1:8889 (Co-Auth Approve/Deny + Bob Live Calendar)
+#    4. Carol Human Approval Console         : http://127.0.0.1:8890 (Co-Auth Approve/Deny + Carol Live Calendar)
 
 # Or deploy across 4 physical machines (macOS + Windows PowerShell mixed LAN):
-python3 -m lineage.native up --role platform --base-port 30500
+python3 -m lineage.native up --role platform --base-port 30500 --console-port 8887
 python3 -m lineage.native up --role alpha --with-pi --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
 python  -m lineage.native up --role beta  --interactive-approval --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
 python  -m lineage.native up --role pay   --interactive-approval --discovery-platform-url https://<M4_IP>:30501 --seed <M4_IP>:30500
 ```
 
-See [`multihost/NATIVE_MULTIHOST_GUIDE.md`](./multihost/NATIVE_MULTIHOST_GUIDE.md) for Windows PowerShell commands, the **Static vs. Dynamic Separation** reference table, and the 5-minute teacher live interactive demo script.
+See [`multihost/NATIVE_MULTIHOST_GUIDE.md`](./multihost/NATIVE_MULTIHOST_GUIDE.md) for Windows PowerShell commands, the **Static vs. Dynamic Separation** reference table, the `:8887` Platform Dashboard, and the 5-minute teacher live interactive demo script (including 3-org real `Pi` meeting negotiation across Alice + Bob + Carol).
 
 ---
 
